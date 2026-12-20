@@ -3,14 +3,16 @@ from __future__ import annotations
 
 import json
 from datetime import date, datetime
-from pathlib import Path
 
 import httpx
 import pytest
+from fastapi import FastAPI, Request
+from fastapi.responses import JSONResponse, Response
 
 from frigate_recap import frigate as frigate_mod
 from frigate_recap.config import (
     AUDIO_BITRATE_BPS,
+    MAX_VIDEO_BITRATE_BPS,
     MIN_VIDEO_BITRATE_BPS,
     RecapConfig,
     day_window,
@@ -649,7 +651,8 @@ class TestDeliveryAndRedaction:
         assert len(attempts_seen) == 3
         # Every retry must send the complete video bytes, never an exhausted stream
         assert all(payload in body for body in attempts_seen)
-        assert 2.0 in sleeps
+        # Attempt 1 sleeps Retry-After (2.0s) instead of double-sleeping; attempt 2 uses backoff (2.0s)
+        assert sleeps == [2.0, 2.0]
 
     def test_delivery_redacts_secrets_in_network_errors(self, tmp_path):
         video = tmp_path / "recap.mp4"
@@ -842,3 +845,307 @@ class TestDeliveryAndRedaction:
                 "error": "HTTP 500",
             }
         ]
+
+
+class TestReviewCleanHardening:
+    def test_from_review_supports_metadata_short_summary_and_null_has_clip(self):
+        raw = {
+            "id": "rev-genai-1",
+            "camera": "front_door",
+            "severity": "alert",
+            "start_time": _ts(9, 15),
+            "end_time": _ts(9, 15, 10),
+            "has_clip": None,
+            "data": {
+                "objects": ["person"],
+                "zones": ["porch"],
+                "metadata": {
+                    "shortSummary": "Courier leaves a cardboard box by the door",
+                },
+            },
+        }
+        ev = RecapEvent.from_review(raw)
+        assert ev.has_clip is True
+        assert ev.description == "Courier leaves a cardboard box by the door"
+        assert lower_third(ev) == "09:15 front_door - person | Courier leaves a cardboard box by the door"
+
+    def test_concurrent_openapi_probe_runs_only_once(self):
+        from concurrent.futures import ThreadPoolExecutor
+
+        probe_count = {"n": 0}
+
+        def handler(request: httpx.Request) -> httpx.Response:
+            if request.url.path == "/api/openapi.json":
+                probe_count["n"] += 1
+                return httpx.Response(
+                    200,
+                    json={"paths": {"/{camera_name}/start/{start_ts}/end/{end_ts}/clip.mp4": {}}},
+                    headers={"content-type": "application/json"},
+                    request=request,
+                )
+            return httpx.Response(404, request=request)
+
+        client = _make_client(handler)
+        with ThreadPoolExecutor(max_workers=4) as pool:
+            urls = list(
+                pool.map(
+                    lambda i: client.review_clip_url(f"cam_{i}", 1700000000.0, 1700000010.0),
+                    range(8),
+                )
+            )
+        client.close()
+        assert probe_count["n"] == 1
+        assert len(urls) == 8
+
+    def test_sanitize_strips_del_and_c1_control_chars(self):
+        cleaned = sanitize_caption("Hello\x7fWorld\x85Next\x90End")
+        assert cleaned == "Hello World Next End"
+
+    def test_cli_rejects_nan_and_inf_float_flags(self):
+        for flag in ("--max-size-mb", "--max-clip-seconds"):
+            for bad in ("nan", "inf", "-inf"):
+                code, _out, err = run_cli([
+                    "--day", REVIEW_DAY.isoformat(),
+                    "--base-url", "http://127.0.0.1:1",
+                    f"{flag}={bad}",
+                ])
+                assert code == 1
+                assert flag in err
+
+    def test_huge_max_size_mb_clamps_below_libx264_int32_limit(self):
+        bps, warning = compute_video_bitrate(10_000.0, 1.0)
+        assert warning is None
+        assert bps == MAX_VIDEO_BITRATE_BPS
+        cmd = final_command("ffmpeg", ["a.mp4", "b.mp4"], "graph", "out.mp4", video_bitrate_bps=10_000_000_000)
+        assert cmd[cmd.index("-b:v") + 1] == f"{MAX_VIDEO_BITRATE_BPS // 1000}k"
+        assert int(cmd[cmd.index("-bufsize") + 1].rstrip("k")) * 1000 < 2_147_483_647
+
+    def test_delivery_redacts_api_base_creds_discord_token_segment_and_4xx_json(self, tmp_path):
+        video = tmp_path / "recap.mp4"
+        video.write_bytes(b"mp4")
+
+        # Telegram API base with embedded credentials + 413 JSON response echoing secret
+        tg_targets = resolve_delivery_targets(
+            deliver_telegram=True,
+            env={
+                "TELEGRAM_BOT_TOKEN": "111:TG_SECRET_999",
+                "TELEGRAM_CHAT_ID": "42",
+                "TELEGRAM_API_BASE": "https://proxyuser:proxypass@tg.example.com/gw-secret",
+            },
+            strict=True,
+        )
+        assert tg_targets[0].label == "telegram:42"
+
+        def tg_handler(request: httpx.Request) -> httpx.Response:
+            return httpx.Response(
+                413,
+                json={"ok": False, "description": "Request Entity Too Large at /gw-secret for proxypass"},
+                request=request,
+            )
+
+        sample_manifest = {
+            "day": "2026-12-19",
+            "included": [{"id": "r1", "camera": "front_door", "label": "person"}],
+            "skipped": [],
+            "per_camera": {"front_door": {"included": 1, "skipped": 0}},
+            "output": {"duration_seconds": 5.0},
+        }
+        tg_results = deliver_recap(
+            tg_targets, video, sample_manifest,
+            transport=httpx.MockTransport(tg_handler),
+            attempts=1, sleep=lambda _s: None, trust_env=False, log=lambda _m: None,
+        )
+        assert tg_results[0].ok is False
+        assert tg_results[0].status_code == 413
+        assert "Request Entity Too Large" in (tg_results[0].error or "")
+        assert "proxypass" not in (tg_results[0].error or "")
+        assert "gw-secret" not in (tg_results[0].error or "")
+
+        # Discord webhook token segment redacted even when echoed standalone
+        dc_secret = "VERY_SECRET_DISCORD_TOKEN_ABC"
+        dc_targets = resolve_delivery_targets(
+            deliver_discord=True,
+            env={"DISCORD_WEBHOOK_URL": f"https://discord.com/api/webhooks/123456/{dc_secret}"},
+            strict=True,
+        )
+        dc_results = deliver_recap(
+            dc_targets, video, sample_manifest,
+            transport=httpx.MockTransport(
+                lambda req: httpx.Response(400, json={"message": f"bad token {dc_secret}"}, request=req)
+            ),
+            attempts=1, sleep=lambda _s: None, trust_env=False, log=lambda _m: None,
+        )
+        assert dc_results[0].ok is False
+        assert dc_secret not in (dc_results[0].error or "")
+        assert "HTTP 400:" in (dc_results[0].error or "")
+
+        # Whitespace or path separators in Telegram token rejected at preflight
+        with pytest.raises(DeliveryConfigError, match="invalid characters"):
+            resolve_delivery_targets(
+                deliver_telegram=True,
+                env={"TELEGRAM_BOT_TOKEN": "123:bad/token", "TELEGRAM_CHAT_ID": "42"},
+                strict=True,
+            )
+
+    @requires_ffmpeg
+    def test_drawtext_path_with_single_quote_and_utf8_renders(self, tmp_path):
+        import subprocess
+
+        from frigate_recap import cards
+        from frigate_recap.normalize import normalize_command
+
+        font = cards.resolve_font()
+        if font is None:
+            pytest.skip("no TrueType font available")
+
+        src = tmp_path / "src.mp4"
+        dst = tmp_path / "out.mp4"
+        quoted_dir = tmp_path / "O'Brien"
+        quoted_dir.mkdir()
+        textfile = quoted_dir / "lower.txt"
+        subprocess.run(
+            [
+                "ffmpeg", "-y", "-nostdin", "-v", "error",
+                "-f", "lavfi", "-i", "color=c=black:s=640x360:r=30:d=1",
+                "-c:v", "libx264", "-pix_fmt", "yuv420p", str(src),
+            ],
+            check=True,
+            capture_output=True,
+        )
+        textfile.write_text(
+            "07:19 café_entrée - person | Livreur dépose colis 100%: 'ok' \\ %{pts}",
+            encoding="utf-8",
+            newline="\n",
+        )
+        proc = subprocess.run(
+            normalize_command("ffmpeg", str(src), str(dst), 1.0, False, drawtext_filter(font, str(textfile))),
+            check=False,
+            capture_output=True,
+            text=True,
+        )
+        assert proc.returncode == 0, proc.stderr
+        assert dst.is_file() and dst.stat().st_size > 0
+
+    @requires_ffmpeg
+    def test_e2e_review_render_with_max_clips_max_size_and_live_http_delivery(self, monkeypatch, tmp_path):
+        import subprocess
+        from tests.conftest import serve
+
+        clip_src = tmp_path / "fixture.mp4"
+        subprocess.run(
+            [
+                "ffmpeg", "-y", "-nostdin", "-v", "error",
+                "-f", "lavfi", "-i", "color=c=navy:s=640x360:r=30:d=2",
+                "-f", "lavfi", "-i", "anullsrc=r=48000:cl=stereo",
+                "-t", "2", "-c:v", "libx264", "-pix_fmt", "yuv420p",
+                "-c:a", "aac", "-b:a", "128k", str(clip_src),
+            ],
+            check=True,
+            capture_output=True,
+        )
+        clip_bytes = clip_src.read_bytes()
+
+        items = [
+            _review_item(
+                "rev/unsafe:id-1",
+                camera="front_door",
+                severity="alert",
+                start=_ts(8, 0),
+                duration=2.0,
+                objects=["person"],
+                title="Driver's 100% delivery: C:\\porch %{pts}",
+                score=0.95,
+            ),
+            _review_item(
+                "rev-2",
+                camera="driveway",
+                severity="alert",
+                start=_ts(9, 0),
+                duration=2.0,
+                objects=["car"],
+                score=0.40,
+            ),
+        ]
+        delivered_uploads: list[tuple[str, dict[str, str], bytes]] = []
+        app = FastAPI()
+
+        @app.get("/api/health")
+        def health():
+            return {"ok": True}
+
+        @app.get("/api/openapi.json")
+        def openapi():
+            return {"paths": {"/{camera_name}/start/{start_ts}/end/{end_ts}/clip.mp4": {"get": {}}}}
+
+        @app.get("/api/review")
+        def review(after: float, before: float):
+            return [i for i in items if after < i["start_time"] < before]
+
+        @app.get("/api/{camera}/start/{start_ts}/end/{end_ts}/clip.mp4")
+        def review_clip(camera: str, start_ts: float, end_ts: float):
+            return Response(
+                content=clip_bytes,
+                media_type="video/mp4",
+                headers={"content-length": str(len(clip_bytes))},
+            )
+
+        @app.post("/hook/super-secret-path")
+        async def webhook(request: Request):
+            body = await request.body()
+            delivered_uploads.append((str(request.url), dict(request.headers), body))
+            return JSONResponse({"ok": True})
+
+        out_dir = tmp_path / "out"
+        bearer = "TOP_SECRET_BEARER_987"
+        with serve(app) as base_url:
+            monkeypatch.setenv("FRIGATE_RECAP_WEBHOOK_TOKEN", bearer)
+
+            # 1. --plan verifies review source, max-clips budget, bitrate flags, and no delivery
+            plan_code, plan_out, plan_err = run_cli([
+                "--day", REVIEW_DAY.isoformat(),
+                "--base-url", base_url,
+                "--source", "review",
+                "--severity", "alert",
+                "--max-clips", "1",
+                "--max-size-mb", "10",
+                "--deliver-webhook", f"{base_url}/hook/super-secret-path?token=mysecretquery",
+                "--plan",
+            ])
+            assert plan_code == 0, plan_err
+            assert "super-secret-path" not in plan_out
+            assert "mysecretquery" not in plan_out
+            assert bearer not in plan_out
+            assert len(delivered_uploads) == 0
+            plan = json.loads(plan_out)
+            assert len([s for s in plan["segments"] if s["kind"] == "clip"]) == 1
+            assert "-b:v" in plan["commands"][-1]
+
+            # 2. Real render + real HTTP delivery against local FastAPI server
+            code, out, err = run_cli([
+                "--day", REVIEW_DAY.isoformat(),
+                "--base-url", base_url,
+                "--source", "review",
+                "--severity", "alert",
+                "--max-clips", "1",
+                "--max-size-mb", "10",
+                "--deliver-webhook", f"{base_url}/hook/super-secret-path?token=mysecretquery",
+                "--out", str(out_dir),
+            ])
+            assert code == 0, f"STDOUT:\n{out}\nSTDERR:\n{err}"
+
+        mp4 = out_dir / f"recap-{REVIEW_DAY.isoformat()}.mp4"
+        manifest_path = out_dir / f"recap-{REVIEW_DAY.isoformat()}.json"
+        assert mp4.is_file() and mp4.stat().st_size > 0
+        assert len(delivered_uploads) == 1
+        _url, hdrs, body = delivered_uploads[0]
+        assert hdrs.get("authorization") == f"Bearer {bearer}"
+        assert mp4.read_bytes() in body
+
+        raw_manifest = manifest_path.read_text(encoding="utf-8")
+        combined_text = out + "\n" + err + "\n" + raw_manifest
+        for secret in ("super-secret-path", "mysecretquery", bearer):
+            assert secret not in combined_text
+        manifest = json.loads(raw_manifest)
+        assert [e["id"] for e in manifest["included"]] == ["rev/unsafe:id-1"]
+        assert manifest["delivery"][0]["ok"] is True
+        assert manifest["delivery"][0]["bytes_sent"] == mp4.stat().st_size

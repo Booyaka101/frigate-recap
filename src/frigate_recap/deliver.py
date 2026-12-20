@@ -7,7 +7,7 @@ import time
 from collections.abc import Mapping
 from dataclasses import dataclass
 from pathlib import Path
-from urllib.parse import urlsplit
+from urllib.parse import parse_qsl, unquote, urlsplit
 
 import httpx
 
@@ -75,11 +75,24 @@ def _url_secrets(url: str) -> tuple[str, ...]:
         return ()
     parsed = urlsplit(url)
     items: list[str] = [url]
-    for part in (parsed.username, parsed.password, parsed.query):
+    for part in (parsed.username, parsed.password, parsed.query, parsed.fragment):
         if part:
             items.append(part)
+            decoded = unquote(part)
+            if decoded and decoded != part:
+                items.append(decoded)
+    if parsed.query:
+        for _key, value in parse_qsl(parsed.query, keep_blank_values=False):
+            if len(value) >= 4:
+                items.append(value)
     if parsed.path and parsed.path != "/":
         items.append(parsed.path)
+        segments = [seg for seg in parsed.path.split("/") if seg]
+        if "webhooks" in segments:
+            idx = segments.index("webhooks")
+            for seg in segments[idx + 2 :]:
+                if len(seg) >= 4:
+                    items.append(seg)
     return tuple(dict.fromkeys(items))
 
 
@@ -122,11 +135,15 @@ def resolve_delivery_targets(
                 raise DeliveryConfigError(
                     f"--deliver-telegram requires {' and '.join(missing)}"
                 )
+            if any(ch.isspace() or ch in "/?#" for ch in token):
+                raise DeliveryConfigError("TELEGRAM_BOT_TOKEN contains invalid characters")
             if not _is_http_url(api_base):
                 raise DeliveryConfigError("TELEGRAM_API_BASE must be an http(s) URL")
         label = f"telegram:{chat_id}" if chat_id else "telegram:<unconfigured>"
         url = f"{api_base}/bot{token}/sendVideo" if token else ""
-        secrets = tuple(s for s in (url, f"bot{token}" if token else "", token) if s)
+        base_secrets = _url_secrets(url) + _url_secrets(api_base)
+        extra_secrets = tuple(s for s in (f"bot{token}" if token else "", token) if s)
+        secrets = tuple(dict.fromkeys(base_secrets + extra_secrets))
         targets.append(
             DeliveryTarget(
                 kind="telegram",
@@ -166,7 +183,8 @@ def resolve_delivery_targets(
                 raise DeliveryConfigError("webhook URL must be an http(s) URL")
         label = redact_url(webhook_url) if webhook_url else "webhook:<unconfigured>"
         headers = (("Authorization", f"Bearer {webhook_token}"),) if webhook_token else ()
-        secrets = _url_secrets(webhook_url) + ((webhook_token,) if webhook_token else ())
+        token_secrets = (f"Bearer {webhook_token}", webhook_token) if webhook_token else ()
+        secrets = tuple(dict.fromkeys(_url_secrets(webhook_url) + token_secrets))
         targets.append(
             DeliveryTarget(
                 kind="webhook",
@@ -250,16 +268,26 @@ def _request_fields(target: DeliveryTarget, caption: str, manifest: dict) -> tup
 
 
 def _check_response_error(target: DeliveryTarget, resp: httpx.Response) -> str | None:
+    body = None
+    try:
+        parsed = resp.json()
+        if isinstance(parsed, dict):
+            body = parsed
+    except ValueError:
+        body = None
+
     if not (200 <= resp.status_code < 300):
-        return f"HTTP {resp.status_code}"
-    if target.kind == "telegram":
-        try:
-            body = resp.json()
-        except ValueError:
-            return None
-        if isinstance(body, dict) and body.get("ok") is False:
-            desc = body.get("description") or "Telegram API returned ok=false"
-            return str(desc)
+        detail = None
+        if body is not None:
+            if target.kind == "telegram" and body.get("description"):
+                detail = str(body["description"])
+            elif target.kind == "discord" and body.get("message"):
+                detail = str(body["message"])
+        return f"HTTP {resp.status_code}: {detail}" if detail else f"HTTP {resp.status_code}"
+
+    if target.kind == "telegram" and body is not None and body.get("ok") is False:
+        desc = body.get("description") or "Telegram API returned ok=false"
+        return str(desc)
     return None
 
 
@@ -276,12 +304,15 @@ def _deliver_one(
     data, file_field = _request_fields(target, caption, manifest)
     headers = dict(target.headers)
 
+    max_attempts = max(1, attempts)
     last_status: int | None = None
     last_error: str | None = None
+    next_delay: float | None = None
 
-    for attempt in range(max(1, attempts)):
+    for attempt in range(max_attempts):
         if attempt:
-            sleep(RETRY_BACKOFF_SECONDS * attempt)
+            sleep(next_delay if next_delay is not None else RETRY_BACKOFF_SECONDS * attempt)
+        next_delay = None
         try:
             with open(video_path, "rb") as fh:
                 files = {file_field: (video_path.name, fh, "video/mp4")}
@@ -294,10 +325,8 @@ def _deliver_one(
         last_status = resp.status_code
         if resp.status_code == 429 or resp.status_code >= 500:
             last_error = f"HTTP {resp.status_code}"
-            if attempt + 1 < attempts:
-                delay = parse_retry_after(resp.headers.get("retry-after"))
-                if delay is not None:
-                    sleep(delay)
+            if attempt + 1 < max_attempts:
+                next_delay = parse_retry_after(resp.headers.get("retry-after"))
             continue
 
         err = _check_response_error(target, resp)

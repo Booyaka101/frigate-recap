@@ -16,7 +16,9 @@ from . import __version__, cards
 from . import manifest as manifest_mod
 from .config import (
     END_SECONDS,
+    MAX_VIDEO_BITRATE_BPS,
     MIN_CLIP_SECONDS,
+    MIN_VIDEO_BITRATE_BPS,
     OUT_SAMPLE_RATE,
     QUIET_SECONDS,
     RecapConfig,
@@ -73,14 +75,14 @@ def _download_all(
         futures = {
             pool.submit(
                 client.download_event_clip, event,
-                str(workdir / f"clip_{index:04d}_{event.id}.mp4"),
+                str(workdir / f"clip_{index:04d}.mp4"),
             ): (index, event)
             for index, event in enumerate(included)
         }
         for done_count, future in enumerate(as_completed(futures), start=1):
             index, event = futures[future]
             ok = future.result()  # re-raises auth failures in this thread
-            results[event.id] = workdir / f"clip_{index:04d}_{event.id}.mp4" if ok else None
+            results[event.id] = workdir / f"clip_{index:04d}.mp4" if ok else None
             log(f"downloaded {done_count}/{len(included)}: {event.camera}/{event.label}")
     return results
 
@@ -93,10 +95,14 @@ def _promote(staging_path: Path, out_path: Path) -> None:
         raise RenderError(f"cannot finalize {out_path.name} (file locked?): {exc}") from exc
 
 
+def _strip_control_chars(text: str) -> str:
+    single_line = "".join(" " if (ord(ch) < 32 or 0x7F <= ord(ch) <= 0x9F) else ch for ch in text)
+    return " ".join(single_line.split())
+
+
 def sanitize_caption(text: str, max_chars: int = CAPTION_MAX_CHARS) -> str:
     """Normalize a GenAI title/description or sub-label into a single line <= max_chars."""
-    single_line = "".join(" " if ord(ch) < 32 else ch for ch in text)
-    cleaned = " ".join(single_line.split())
+    cleaned = _strip_control_chars(text)
     if len(cleaned) <= max_chars:
         return cleaned
     if max_chars <= 3:
@@ -119,7 +125,9 @@ def lower_third(event: RecapEvent, tz=None, *, escape: bool = False) -> str:
         when = datetime.fromtimestamp(event.start_time, tz=tz)
     else:
         when = datetime.fromtimestamp(event.start_time)
-    base = f"{when:%H:%M} {event.camera} - {event.label}"
+    camera = _strip_control_chars(event.camera)
+    label = _strip_control_chars(event.label)
+    base = f"{when:%H:%M} {camera} - {label}"
     raw_caption = (
         event.title
         or event.description
@@ -254,12 +262,13 @@ def xfade_graphs(durations: list[float], xfade: float) -> tuple[str, str]:
 
 
 def _escape_filter_path(path: str) -> str:
-    # The graph parser splits filter options on ':' even inside single quotes,
-    # so colons need a backslash as well (C\:/style paths); a quote itself is
-    # written by closing the quote and escaping. Backslashes are normalised to
-    # forward slashes first so they stay literal inside the quotes.
+    # Filter options go through two ffmpeg parsers: the filtergraph parser
+    # strips our outer single quotes, then drawtext's option parser splits on
+    # ':' and treats bare single quotes as delimiters. Normalizing to forward
+    # slashes, escaping ':' as '\:', and escaping "'" as "'\\\''" survives both
+    # passes on Windows and POSIX paths alike.
     normalized = str(path).replace("\\", "/")
-    normalized = normalized.replace("'", "'\\''")
+    normalized = normalized.replace("'", "'\\\\\\''")
     return normalized.replace(":", "\\:")
 
 
@@ -414,7 +423,9 @@ def final_command(
     for path in segment_paths:
         inputs += ["-i", str(path)]
     if video_bitrate_bps is not None:
-        kbps = max(250, int(video_bitrate_bps // 1000))
+        min_kbps = MIN_VIDEO_BITRATE_BPS // 1000
+        max_kbps = MAX_VIDEO_BITRATE_BPS // 1000
+        kbps = min(max_kbps, max(min_kbps, int(video_bitrate_bps // 1000)))
         maxrate_k = int(round(kbps * 1.5))
         bufsize_k = kbps * 2
         video_args = [

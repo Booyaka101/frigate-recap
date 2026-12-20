@@ -30,7 +30,6 @@ from tests.fixtures import (
     low_score_event,
     midnight_spanning_event,
     no_clip_event,
-    short_event,
     summary_extra_rows,
     summary_rows,
     worked_example_events,

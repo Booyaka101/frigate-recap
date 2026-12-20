@@ -1,5 +1,38 @@
 # Changelog
 
+## 0.2.1 - 2026-12-20
+
+Review-pass hardening and lean source distribution packaging.
+
+- Packaging: exclude `examples/`, `.github/`, `.scratch/`, `.tools/`, `recaps/`, and
+  `PROGRESS.md` from `[tool.hatch.build.targets.sdist]`, reducing the PyPI sdist from
+  3.89 MB to ~75 KB.
+- Drawtext and ffmpeg safety:
+  - Fix two-level single-quote escaping in `_escape_filter_path()` so paths containing
+    apostrophes render cleanly with ffmpeg `drawtext` on Windows and POSIX.
+  - Strip DEL (`0x7F`) and C1 control characters (`0x80`-`0x9F`) in captions, camera
+    names, and labels.
+  - Clamp the `--max-size-mb` video bitrate ceiling at 500 Mbps (`MAX_VIDEO_BITRATE_BPS`)
+    so short recaps with large size budgets cannot overflow libx264's 32-bit rate-control
+    limits, and reject `nan`/`inf` values on `--max-size-mb` and `--max-clip-seconds`.
+  - Use index-only clip staging filenames (`clip_0000.mp4`) so unsafe characters in
+    event or review IDs cannot fail on Windows or escape the temp directory.
+- Review API and client hardening:
+  - Parse Frigate 0.15/0.16 `data.metadata.shortSummary`, `data.metadata.description`,
+    and `data.metadata.scene` fallbacks and treat `has_clip: null` on review items as
+    downloadable.
+  - Serialize OpenAPI route probing with a lock so concurrent clip downloads probe
+    `/api/openapi.json` once.
+  - Avoid double-sleeping when `429` responses provide `Retry-After`, validate numeric
+    `Content-Length` headers, and unlink partial files on short reads.
+- Delivery hardening:
+  - Redact `TELEGRAM_API_BASE` credentials/paths, Discord webhook token segments,
+    query parameter values, fragments, and `Bearer` headers across network errors and
+    4xx JSON responses.
+  - Reject whitespace or URL path separators in `TELEGRAM_BOT_TOKEN` during preflight.
+  - Surface redacted Telegram `description` and Discord `message` details on 4xx API
+    responses and avoid double-sleeping on `429 Retry-After`.
+
 ## 0.2.0 - 2026-12-20
 
 Frigate Review API, GenAI captions, clip and file-size budgeting, and opt-in chat delivery.

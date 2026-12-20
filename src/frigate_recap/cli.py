@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import math
 import os
 import sys
 from datetime import date, timedelta
@@ -166,13 +167,13 @@ def main(argv: list[str] | None = None) -> int:
     if args.min_score is not None and not 0.0 <= args.min_score <= 1.0:
         print("error: --min-score must be between 0.0 and 1.0", file=sys.stderr)
         return 1
-    if args.max_clip_seconds <= 0:
+    if not math.isfinite(args.max_clip_seconds) or args.max_clip_seconds <= 0:
         print("error: --max-clip-seconds must be positive", file=sys.stderr)
         return 1
     if args.max_clips is not None and args.max_clips <= 0:
         print("error: --max-clips must be a positive integer", file=sys.stderr)
         return 1
-    if args.max_size_mb is not None and args.max_size_mb <= 0:
+    if args.max_size_mb is not None and (not math.isfinite(args.max_size_mb) or args.max_size_mb <= 0):
         print("error: --max-size-mb must be positive", file=sys.stderr)
         return 1
 

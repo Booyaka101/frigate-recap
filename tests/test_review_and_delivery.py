@@ -29,6 +29,7 @@ from frigate_recap.frigate import (
     SKIP_MAX_CLIPS,
     SKIP_SEVERITY_FILTER,
     apply_max_clips,
+    parse_retry_after,
     select_events,
 )
 from frigate_recap.normalize import compute_video_bitrate
@@ -684,6 +685,36 @@ class TestDeliveryAndRedaction:
         assert redact_url("https://user:pw@example.com:8443/hook/secret?a=1") == "https://example.com:8443"
         assert redact_url("https://discord.com/api/webhooks/1/abc") == "https://discord.com"
         assert redact_secrets("tok=abc123", ("abc123",)) == "tok=[REDACTED]"
+        assert parse_retry_after("5") == 5.0
+        assert parse_retry_after("999") == 30.0
+        assert parse_retry_after("-3") == 0.0
+        assert parse_retry_after("nan") is None
+        assert parse_retry_after("inf") is None
+        assert parse_retry_after("not-a-number") is None
+
+    def test_plan_skips_delivery_even_when_env_unset_and_cli_webhook_env_flag(self, monkeypatch, tmp_path):
+        from frigate_recap.cli import build_parser
+
+        # --deliver-webhook without explicit URL parses as "" (enables env lookup)
+        parsed = build_parser().parse_args(["--deliver-webhook", "--out", str(tmp_path)])
+        assert parsed.deliver_webhook == ""
+        monkeypatch.setenv("FRIGATE_RECAP_WEBHOOK_URL", "https://ntfy.example.com/secret-topic")
+        targets = resolve_delivery_targets(deliver_webhook=parsed.deliver_webhook, strict=True)
+        assert targets[0].label == "https://ntfy.example.com"
+
+        # --plan with --deliver-telegram and unset env vars succeeds without raising or sending
+        cfg = RecapConfig(
+            base_url="http://frigate.test",
+            day=REVIEW_DAY,
+            source="review",
+            severity="alert",
+            out_dir=str(tmp_path),
+            deliver_telegram=True,
+        )
+        client = _make_client(lambda _req: _json_resp([]))
+        plan = plan_recap(cfg, client)
+        client.close()
+        assert plan["delivery_targets"] == ["telegram:<unconfigured>"]
 
     def test_missing_env_preflight_errors(self):
         with pytest.raises(DeliveryConfigError, match="TELEGRAM_BOT_TOKEN"):

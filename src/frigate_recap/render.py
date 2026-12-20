@@ -189,6 +189,8 @@ class Segment:
                     "start_time": self.event.start_time,
                 }
             )
+            if self.event.severity is not None:
+                data["severity"] = self.event.severity
         return data
 
 

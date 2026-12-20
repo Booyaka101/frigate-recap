@@ -1,6 +1,7 @@
 """Frigate REST API client with retries, plus the event model and day filtering."""
 from __future__ import annotations
 
+import math
 import time
 from dataclasses import dataclass
 from urllib.parse import quote
@@ -81,6 +82,26 @@ def _format_ts(value: float) -> str:
     return f"{value:.3f}".rstrip("0").rstrip(".")
 
 
+def parse_retry_after(header: str | None, cap: float = 30.0) -> float | None:
+    """Parse a numeric Retry-After header, clamped to [0.0, cap]."""
+    if not header:
+        return None
+    try:
+        delay = float(header.strip())
+    except ValueError:
+        return None
+    if not math.isfinite(delay):
+        return None
+    return max(0.0, min(delay, cap))
+
+
+def _extract_genai_metadata(raw: dict, data: dict) -> tuple[str | None, str | None]:
+    metadata = data.get("metadata") if isinstance(data.get("metadata"), dict) else {}
+    title = _clean_text(metadata.get("title"))
+    description = _clean_text(data.get("description")) or _clean_text(raw.get("description"))
+    return title, description
+
+
 @dataclass(frozen=True)
 class RecapEvent:
     id: str
@@ -108,7 +129,7 @@ class RecapEvent:
     @classmethod
     def from_api(cls, raw: dict) -> "RecapEvent":
         data = raw.get("data") or {}
-        metadata = data.get("metadata") if isinstance(data.get("metadata"), dict) else {}
+        title, description = _extract_genai_metadata(raw, data)
         end_time = raw.get("end_time")
         score = data.get("score")
         label = str(raw.get("label", ""))
@@ -128,15 +149,15 @@ class RecapEvent:
             source="events",
             severity=None,
             objects=(label,) if label else (),
-            title=_clean_text(metadata.get("title")),
-            description=_clean_text(raw.get("description")) or _clean_text(data.get("description")),
+            title=title,
+            description=description,
             sub_labels=sub_labels,
         )
 
     @classmethod
     def from_review(cls, raw: dict) -> "RecapEvent":
         data = raw.get("data") or {}
-        metadata = data.get("metadata") if isinstance(data.get("metadata"), dict) else {}
+        title, description = _extract_genai_metadata(raw, data)
         end_time = raw.get("end_time")
         severity = _clean_text(raw.get("severity"))
         objects = tuple(str(obj) for obj in (data.get("objects") or ()) if obj)
@@ -158,8 +179,8 @@ class RecapEvent:
             source="review",
             severity=severity,
             objects=objects,
-            title=_clean_text(metadata.get("title")),
-            description=_clean_text(data.get("description")) or _clean_text(raw.get("description")),
+            title=title,
+            description=description,
             sub_labels=_parse_sub_labels(data.get("sub_labels") or raw.get("sub_label")),
         )
 
@@ -346,12 +367,10 @@ class FrigateClient:
         return self.clip_url(event.id)
 
     def _sleep_retry_after(self, resp: httpx.Response, attempt: int) -> None:
-        retry_after = resp.headers.get("retry-after")
-        if attempt + 1 < self._attempts and retry_after:
-            try:
-                self._sleep(min(float(retry_after), 30.0))
-            except ValueError:
-                pass
+        if attempt + 1 < self._attempts:
+            delay = parse_retry_after(resp.headers.get("retry-after"))
+            if delay is not None:
+                self._sleep(delay)
 
     def _get(self, path: str, params: dict | None = None) -> httpx.Response:
         last_error: Exception | None = None

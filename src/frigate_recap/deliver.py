@@ -11,7 +11,7 @@ from urllib.parse import urlsplit
 
 import httpx
 
-from .frigate import RETRY_ATTEMPTS, RETRY_BACKOFF_SECONDS
+from .frigate import RETRY_ATTEMPTS, RETRY_BACKOFF_SECONDS, parse_retry_after
 
 DEFAULT_TELEGRAM_API_BASE = "https://api.telegram.org"
 TELEGRAM_CAPTION_LIMIT = 1024
@@ -75,7 +75,7 @@ def _url_secrets(url: str) -> tuple[str, ...]:
         return ()
     parsed = urlsplit(url)
     items: list[str] = [url]
-    for part in (parsed.password, parsed.query):
+    for part in (parsed.username, parsed.password, parsed.query):
         if part:
             items.append(part)
     if parsed.path and parsed.path != "/":
@@ -294,12 +294,10 @@ def _deliver_one(
         last_status = resp.status_code
         if resp.status_code == 429 or resp.status_code >= 500:
             last_error = f"HTTP {resp.status_code}"
-            retry_after = resp.headers.get("retry-after")
-            if attempt + 1 < attempts and retry_after:
-                try:
-                    sleep(min(float(retry_after), 30.0))
-                except ValueError:
-                    pass
+            if attempt + 1 < attempts:
+                delay = parse_retry_after(resp.headers.get("retry-after"))
+                if delay is not None:
+                    sleep(delay)
             continue
 
         err = _check_response_error(target, resp)

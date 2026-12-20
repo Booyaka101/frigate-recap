@@ -12,6 +12,7 @@ RETRY_ATTEMPTS = 3
 RETRY_BACKOFF_SECONDS = 1.0
 MAX_PAGES = 40
 CLIP_TEMPLATE = "/api/events/{event_id}/clip.mp4"
+REVIEW_CLIP_TEMPLATE = "/api/{camera}/start/{start_ts}/end/{end_ts}/clip.mp4"
 OPENAPI_CANDIDATES = ("/api/openapi.json", "/openapi.json")
 
 
@@ -34,13 +35,50 @@ class FrigateApiError(FrigateError):
 SKIP_NO_CLIP = "has_clip false"
 SKIP_IN_PROGRESS = "event still in progress (no end_time)"
 SKIP_OUT_OF_WINDOW = "starts outside the requested day"
+SKIP_SEVERITY_FILTER = "outside --severity filter"
 SKIP_CAMERA_FILTER = "outside --camera filter"
 SKIP_LABEL_FILTER = "outside --label filter"
 SKIP_ZONE_FILTER = "outside --zone filter"
 SKIP_LOW_SCORE = "score below --min-score"
+SKIP_MAX_CLIPS = "exceeded --max-clips budget"
 SKIP_DOWNLOAD_FAILED = "clip download failed after retries"
 SKIP_PROBE_FAILED = "clip could not be probed"
 SKIP_TOO_SHORT = "clip shorter than the crossfade window"
+
+
+def _clean_text(value) -> str | None:
+    if not isinstance(value, str):
+        return None
+    cleaned = value.strip()
+    return cleaned or None
+
+
+def _parse_sub_labels(value) -> tuple[str, ...]:
+    if not value:
+        return ()
+    if isinstance(value, str):
+        cleaned = value.strip()
+        return (cleaned,) if cleaned else ()
+    if isinstance(value, (list, tuple)):
+        if (
+            len(value) == 2
+            and isinstance(value[0], str)
+            and (value[1] is None or isinstance(value[1], (int, float)))
+        ):
+            cleaned = value[0].strip()
+            return (cleaned,) if cleaned else ()
+        seen: list[str] = []
+        for item in value:
+            candidate = item[0] if isinstance(item, (list, tuple)) and item else item
+            cleaned = _clean_text(candidate)
+            if cleaned and cleaned not in seen:
+                seen.append(cleaned)
+        return tuple(seen)
+    return ()
+
+
+def _format_ts(value: float) -> str:
+    return f"{value:.3f}".rstrip("0").rstrip(".")
 
 
 @dataclass(frozen=True)
@@ -54,6 +92,12 @@ class RecapEvent:
     has_clip: bool
     has_snapshot: bool
     score: float | None
+    source: str = "events"
+    severity: str | None = None
+    objects: tuple[str, ...] = ()
+    title: str | None = None
+    description: str | None = None
+    sub_labels: tuple[str, ...] = ()
 
     @property
     def duration(self) -> float | None:
@@ -64,18 +108,59 @@ class RecapEvent:
     @classmethod
     def from_api(cls, raw: dict) -> "RecapEvent":
         data = raw.get("data") or {}
+        metadata = data.get("metadata") if isinstance(data.get("metadata"), dict) else {}
         end_time = raw.get("end_time")
         score = data.get("score")
+        label = str(raw.get("label", ""))
+        sub_labels = _parse_sub_labels(
+            raw.get("sub_label") or data.get("sub_label") or data.get("sub_labels")
+        )
         return cls(
             id=str(raw.get("id", "")),
             camera=str(raw.get("camera", "")),
-            label=str(raw.get("label", "")),
+            label=label,
             zones=tuple(raw.get("zones") or ()),
             start_time=float(raw.get("start_time") or 0.0),
             end_time=float(end_time) if end_time is not None else None,
             has_clip=bool(raw.get("has_clip")),
             has_snapshot=bool(raw.get("has_snapshot")),
             score=float(score) if score is not None else None,
+            source="events",
+            severity=None,
+            objects=(label,) if label else (),
+            title=_clean_text(metadata.get("title")),
+            description=_clean_text(raw.get("description")) or _clean_text(data.get("description")),
+            sub_labels=sub_labels,
+        )
+
+    @classmethod
+    def from_review(cls, raw: dict) -> "RecapEvent":
+        data = raw.get("data") or {}
+        metadata = data.get("metadata") if isinstance(data.get("metadata"), dict) else {}
+        end_time = raw.get("end_time")
+        severity = _clean_text(raw.get("severity"))
+        objects = tuple(str(obj) for obj in (data.get("objects") or ()) if obj)
+        zones = tuple(str(z) for z in (data.get("zones") or raw.get("zones") or ()) if z)
+        label = objects[0] if objects else str(raw.get("label") or severity or "")
+        score = data.get("score")
+        if score is None:
+            score = data.get("top_score") if data.get("top_score") is not None else raw.get("score")
+        return cls(
+            id=str(raw.get("id", "")),
+            camera=str(raw.get("camera", "")),
+            label=label,
+            zones=zones,
+            start_time=float(raw.get("start_time") or 0.0),
+            end_time=float(end_time) if end_time is not None else None,
+            has_clip=bool(raw.get("has_clip", True)),
+            has_snapshot=bool(raw.get("has_snapshot") or raw.get("thumb_path")),
+            score=float(score) if score is not None else None,
+            source="review",
+            severity=severity,
+            objects=objects,
+            title=_clean_text(metadata.get("title")),
+            description=_clean_text(data.get("description")) or _clean_text(raw.get("description")),
+            sub_labels=_parse_sub_labels(data.get("sub_labels") or raw.get("sub_label")),
         )
 
 
@@ -85,6 +170,28 @@ class SkippedEvent:
     reason: str
 
 
+def apply_max_clips(
+    included: list[RecapEvent],
+    max_clips: int | None,
+) -> tuple[list[RecapEvent], list[SkippedEvent]]:
+    """Keep at most max_clips events ranked by (alert, score, duration),
+    then restore chronological (start_time, id) order."""
+    if max_clips is None or len(included) <= max_clips:
+        return included, []
+    chronological = sorted(included, key=lambda e: (e.start_time, e.id))
+    ranked = sorted(
+        chronological,
+        key=lambda e: (e.severity == "alert", e.score or 0.0, e.duration or 0.0),
+        reverse=True,
+    )
+    kept = sorted(ranked[:max_clips], key=lambda e: (e.start_time, e.id))
+    dropped = [
+        SkippedEvent(event, SKIP_MAX_CLIPS)
+        for event in sorted(ranked[max_clips:], key=lambda e: (e.start_time, e.id))
+    ]
+    return kept, dropped
+
+
 def select_events(
     raw_events: list[dict],
     window: tuple[float, float],
@@ -92,6 +199,10 @@ def select_events(
     labels: tuple[str, ...] = (),
     zone: str | None = None,
     min_score: float | None = None,
+    *,
+    source: str = "events",
+    severity: str | None = None,
+    max_clips: int | None = None,
 ) -> tuple[list[RecapEvent], list[SkippedEvent]]:
     """Apply every filter client-side; the API query is only a pre-filter.
 
@@ -102,18 +213,22 @@ def select_events(
     included: list[RecapEvent] = []
     skipped: list[SkippedEvent] = []
     seen: set[str] = set()
+    parser = RecapEvent.from_review if source == "review" else RecapEvent.from_api
 
     for raw in raw_events:
-        event = RecapEvent.from_api(raw)
+        event = parser(raw)
         if event.id in seen:
             continue
         seen.add(event.id)
 
+        event_labels = event.objects or ((event.label,) if event.label else ())
         if not (window_start <= event.start_time < window_end):
             skipped.append(SkippedEvent(event, SKIP_OUT_OF_WINDOW))
+        elif source == "review" and severity and severity != "all" and event.severity != severity:
+            skipped.append(SkippedEvent(event, SKIP_SEVERITY_FILTER))
         elif camera and event.camera != camera:
             skipped.append(SkippedEvent(event, SKIP_CAMERA_FILTER))
-        elif labels and event.label not in labels:
+        elif labels and not any(lbl in labels for lbl in event_labels):
             skipped.append(SkippedEvent(event, SKIP_LABEL_FILTER))
         elif zone and zone not in event.zones:
             skipped.append(SkippedEvent(event, SKIP_ZONE_FILTER))
@@ -127,6 +242,8 @@ def select_events(
             included.append(event)
 
     included.sort(key=lambda e: (e.start_time, e.id))
+    included, budget_skipped = apply_max_clips(included, max_clips)
+    skipped.extend(budget_skipped)
     return included, skipped
 
 
@@ -157,22 +274,16 @@ class FrigateClient:
         )
         self._attempts = max(1, attempts)
         self._sleep = sleep
+        self._openapi_paths: dict | None = None
         self._clip_template: str | None = None
+        self._review_clip_template: str | None = None
 
     def close(self) -> None:
         self._client.close()
 
-    def clip_url(self, event_id: str) -> str:
-        """Clip URL for an event, from the server's own OpenAPI when reachable.
-
-        0.14 through 0.18 all expose the same route, so any probe failure
-        quietly falls back to the known template; this only catches drift.
-        """
-        if self._clip_template is None:
-            self._clip_template = self._resolve_clip_template()
-        return self._clip_template.format(event_id=quote(event_id, safe=""))
-
-    def _resolve_clip_template(self) -> str:
+    def _fetch_openapi_paths(self) -> dict:
+        if self._openapi_paths is not None:
+            return self._openapi_paths
         for candidate in OPENAPI_CANDIDATES:
             try:
                 resp = self._client.get(candidate)
@@ -184,10 +295,63 @@ class FrigateClient:
                 paths = (resp.json() or {}).get("paths") or {}
             except ValueError:
                 continue
-            for path in paths:
-                if path.endswith("/clip.mp4") and "{event_id}" in path:
-                    return path if path.startswith("/api/") else f"/api{path}"
-        return CLIP_TEMPLATE
+            if isinstance(paths, dict):
+                self._openapi_paths = paths
+                return paths
+        self._openapi_paths = {}
+        return self._openapi_paths
+
+    def _resolve_template(self, predicate, default: str, transform=None) -> str:
+        for path in self._fetch_openapi_paths():
+            if predicate(path):
+                resolved = path if path.startswith("/api/") else f"/api{path}"
+                return transform(resolved) if transform else resolved
+        return default
+
+    def clip_url(self, event_id: str) -> str:
+        """Clip URL for an event, from the server's own OpenAPI when reachable.
+
+        0.14 through 0.18 all expose the same route, so any probe failure
+        quietly falls back to the known template; this only catches drift.
+        """
+        if self._clip_template is None:
+            self._clip_template = self._resolve_template(
+                lambda p: p.endswith("/clip.mp4") and "{event_id}" in p,
+                CLIP_TEMPLATE,
+            )
+        return self._clip_template.format(event_id=quote(event_id, safe=""))
+
+    def review_clip_url(self, camera: str, start_ts: float, end_ts: float) -> str:
+        """Recording clip URL for a review segment, probed from OpenAPI with fallback."""
+        if self._review_clip_template is None:
+            self._review_clip_template = self._resolve_template(
+                lambda p: (
+                    p.endswith("/clip.mp4")
+                    and ("{camera}" in p or "{camera_name}" in p)
+                    and "{start_ts}" in p
+                    and "{end_ts}" in p
+                ),
+                REVIEW_CLIP_TEMPLATE,
+                transform=lambda p: p.replace("{camera_name}", "{camera}"),
+            )
+        return self._review_clip_template.format(
+            camera=quote(camera, safe=""),
+            start_ts=_format_ts(start_ts),
+            end_ts=_format_ts(end_ts),
+        )
+
+    def event_clip_url(self, event: RecapEvent) -> str:
+        if event.source == "review" and event.end_time is not None:
+            return self.review_clip_url(event.camera, event.start_time, event.end_time)
+        return self.clip_url(event.id)
+
+    def _sleep_retry_after(self, resp: httpx.Response, attempt: int) -> None:
+        retry_after = resp.headers.get("retry-after")
+        if attempt + 1 < self._attempts and retry_after:
+            try:
+                self._sleep(min(float(retry_after), 30.0))
+            except ValueError:
+                pass
 
     def _get(self, path: str, params: dict | None = None) -> httpx.Response:
         last_error: Exception | None = None
@@ -206,12 +370,7 @@ class FrigateClient:
                 return resp
             if resp.status_code == 429 or resp.status_code >= 500:
                 last_error = FrigateApiError(f"HTTP {resp.status_code} from {path}")
-                retry_after = resp.headers.get("retry-after")
-                if attempt + 1 < self._attempts and retry_after:
-                    try:
-                        self._sleep(min(float(retry_after), 30.0))
-                    except ValueError:
-                        pass
+                self._sleep_retry_after(resp, attempt)
                 continue
             raise FrigateApiError(f"HTTP {resp.status_code} from {path}")
         if isinstance(last_error, FrigateApiError):
@@ -226,6 +385,47 @@ class FrigateClient:
             raise FrigateApiError(
                 f"unexpected response from {path}: not JSON ({resp.headers.get('content-type', 'no content-type')})"
             ) from exc
+
+    def _paginate(
+        self,
+        path: str,
+        initial_cursor,
+        build_params,
+        advance_cursor,
+        on_no_fresh,
+        noun: str,
+    ) -> tuple[list[dict], str | None]:
+        items: list[dict] = []
+        seen: set[str] = set()
+        cursor = initial_cursor
+        note: str | None = None
+
+        for _ in range(MAX_PAGES):
+            page = self._get_json(path, build_params(cursor))
+            if not isinstance(page, list):
+                raise FrigateApiError(f"unexpected {path} response: expected a JSON array")
+            if not page:
+                break
+
+            fresh = [
+                raw for raw in page
+                if isinstance(raw, dict) and str(raw.get("id", "")) not in seen
+            ]
+            for raw in fresh:
+                seen.add(str(raw.get("id", "")))
+            items.extend(fresh)
+
+            if not fresh:
+                note = on_no_fresh(page, items)
+                break
+            next_cursor = advance_cursor(cursor, page, fresh)
+            if next_cursor is None:
+                break
+            cursor = next_cursor
+        else:
+            note = f"stopped after {MAX_PAGES} pages ({len(items)} {noun})"
+
+        return items, note
 
     def events(
         self,
@@ -245,46 +445,81 @@ class FrigateClient:
         below what we asked for still yields everything; a server that ignores
         `offset` is detected by page overlap and reported instead of looping.
         """
-        events: list[dict] = []
-        seen: set[str] = set()
-        offset = 0
-        note: str | None = None
+        base: dict = {"after": f"{after:.3f}", "before": f"{before:.3f}"}
+        if camera:
+            base["camera"] = camera
+        if labels:
+            base["label"] = ",".join(labels)
+        if zone:
+            base["zone"] = zone
+        if min_score is not None:
+            base["min_score"] = min_score
 
-        for _ in range(MAX_PAGES):
-            params: dict = {
-                "after": f"{after:.3f}",
-                "before": f"{before:.3f}",
-                "limit": PAGE_SIZE,
-                "offset": offset,
-            }
-            if camera:
-                params["camera"] = camera
-            if labels:
-                params["label"] = ",".join(labels)
-            if zone:
-                params["zone"] = zone
-            if min_score is not None:
-                params["min_score"] = min_score
+        return self._paginate(
+            "/api/events",
+            initial_cursor=0,
+            build_params=lambda offset: {**base, "limit": PAGE_SIZE, "offset": offset},
+            advance_cursor=lambda offset, page, _fresh: offset + len(page),
+            on_no_fresh=lambda _page, items: (
+                f"server ignored offset paging; results capped at {len(items)} events"
+            ),
+            noun="events",
+        )
 
-            page = self._get_json("/api/events", params)
-            if not isinstance(page, list):
-                raise FrigateApiError("unexpected /api/events response: expected a JSON array")
-            if not page:
-                break
+    def reviews(
+        self,
+        after: float,
+        before: float,
+        camera: str | None = None,
+        labels: tuple[str, ...] = (),
+        severity: str | None = None,
+    ) -> tuple[list[dict], str | None]:
+        """Fetch review items from /api/review with start_time in (after, before).
 
-            fresh = [raw for raw in page if isinstance(raw, dict) and raw.get("id") not in seen]
-            for raw in fresh:
-                seen.add(str(raw["id"]))
-            events.extend(fresh)
+        Frigate's /api/review uses `cameras`/`labels`/`severity` and paginates
+        newest-first via `before`. When `severity` is `"all"` or None, the param
+        is omitted so Frigate returns both alerts and detections.
+        """
+        base: dict = {"after": f"{after:.3f}"}
+        if camera:
+            base["cameras"] = camera
+        if labels:
+            base["labels"] = ",".join(labels)
+        if severity and severity != "all":
+            base["severity"] = severity
 
-            if not fresh:
-                note = f"server ignored offset paging; results capped at {len(events)} events"
-                break
-            offset += len(page)
-        else:
-            note = f"stopped after {MAX_PAGES} pages ({len(events)} events)"
+        def build_params(current_before: float) -> dict:
+            formatted = f"{current_before:.6f}".rstrip("0").rstrip(".")
+            if "." not in formatted:
+                formatted += ".000"
+            return {**base, "before": formatted, "limit": PAGE_SIZE}
 
-        return events, note
+        def advance_cursor(current_before: float, _page: list, fresh: list[dict]) -> float | None:
+            times = [
+                float(raw["start_time"])
+                for raw in fresh
+                if raw.get("start_time") is not None
+            ]
+            if not times:
+                return None
+            oldest = min(times)
+            if oldest <= after or oldest >= current_before:
+                return None
+            return oldest
+
+        def on_no_fresh(page: list, items: list[dict]) -> str | None:
+            if len(page) >= PAGE_SIZE:
+                return f"server ignored before paging; results capped at {len(items)} review items"
+            return None
+
+        return self._paginate(
+            "/api/review",
+            initial_cursor=before,
+            build_params=build_params,
+            advance_cursor=advance_cursor,
+            on_no_fresh=on_no_fresh,
+            noun="review items",
+        )
 
     def event_summary(self, timezone: str | None = None) -> list[dict]:
         params = {"timezone": timezone} if timezone else {}
@@ -293,9 +528,8 @@ class FrigateClient:
             raise FrigateApiError("unexpected /api/events/summary response: expected a JSON array")
         return rows
 
-    def download_clip(self, event_id: str, dest_path: str) -> bool:
-        """Download an event clip, retrying transient failures. False after 3 attempts."""
-        url = self.clip_url(event_id)
+    def _download_url(self, url: str, dest_path: str) -> bool:
+        """Stream a clip URL to disk, retrying transient failures. False after retries."""
         last_error: Exception | None = None
         for attempt in range(self._attempts):
             if attempt:
@@ -311,6 +545,7 @@ class FrigateClient:
                         break
                     if resp.status_code == 429 or resp.status_code >= 500:
                         last_error = FrigateApiError(f"HTTP {resp.status_code}")
+                        self._sleep_retry_after(resp, attempt)
                         continue
                     if resp.status_code >= 400:
                         last_error = FrigateApiError(f"HTTP {resp.status_code}")
@@ -335,3 +570,21 @@ class FrigateClient:
         if isinstance(last_error, FrigateAuthError):
             raise last_error
         return False
+
+    def download_clip(self, event_id: str, dest_path: str) -> bool:
+        """Download an event clip, retrying transient failures. False after 3 attempts."""
+        return self._download_url(self.clip_url(event_id), dest_path)
+
+    def download_review_clip(
+        self,
+        camera: str,
+        start_ts: float,
+        end_ts: float,
+        dest_path: str,
+    ) -> bool:
+        """Download a review segment clip, retrying transient failures."""
+        return self._download_url(self.review_clip_url(camera, start_ts, end_ts), dest_path)
+
+    def download_event_clip(self, event: RecapEvent, dest_path: str) -> bool:
+        """Download the clip for either a legacy event or a review item."""
+        return self._download_url(self.event_clip_url(event), dest_path)

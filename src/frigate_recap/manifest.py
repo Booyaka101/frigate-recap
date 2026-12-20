@@ -66,6 +66,7 @@ def build_manifest(
     clip_seconds: dict[str, float] | None = None,
     expected_duration: float | None = None,
     wall_seconds: float | None = None,
+    delivery: list[dict] | None = None,
 ) -> dict:
     per_camera: dict[str, dict[str, int]] = {}
     per_label: dict[str, int] = {}
@@ -86,11 +87,15 @@ def build_manifest(
         "day": cfg.day.isoformat(),
         "timezone": cfg.tz_name or "local",
         "filters": {
+            "source": cfg.source,
+            "severity": cfg.effective_severity,
             "camera": cfg.camera,
             "labels": list(cfg.labels),
             "zone": cfg.zone,
             "min_score": cfg.min_score,
             "max_clip_seconds": cfg.max_clip_seconds,
+            "max_clips": cfg.max_clips,
+            "max_size_mb": cfg.max_size_mb,
         },
         "stats": stats,
         "wall_seconds": round(wall_seconds, 1) if wall_seconds is not None else None,
@@ -105,6 +110,10 @@ def build_manifest(
                 "duration_seconds": round(event.duration, 3) if event.duration is not None else None,
                 "clip_seconds": round(clip_seconds[event.id], 3) if event.id in clip_seconds else None,
                 "score": event.score,
+                **({"severity": event.severity} if event.severity is not None else {}),
+                **({"title": event.title} if event.title else {}),
+                **({"description": event.description} if event.description else {}),
+                **({"sub_labels": list(event.sub_labels)} if event.sub_labels else {}),
             }
             for event in included
         ],
@@ -122,6 +131,7 @@ def build_manifest(
             "height": 1080,
             "fps": 30,
         },
+        **({"delivery": delivery} if delivery is not None else {}),
         **({"versions": versions} if versions else {}),
         **({"note": note} if note else {}),
     }

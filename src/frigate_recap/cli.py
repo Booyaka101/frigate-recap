@@ -9,7 +9,18 @@ from datetime import date, timedelta
 
 from . import __version__
 from .cards import CardsError
-from .config import DEFAULT_MAX_CLIP_SECONDS, RecapConfig, base_url_from_env, api_key_from_env, bearer_from_env, parse_day, resolve_tz
+from .config import (
+    DEFAULT_MAX_CLIP_SECONDS,
+    RecapConfig,
+    VALID_SEVERITIES,
+    VALID_SOURCES,
+    api_key_from_env,
+    base_url_from_env,
+    bearer_from_env,
+    parse_day,
+    resolve_tz,
+)
+from .deliver import DeliveryError, resolve_delivery_targets
 from .frigate import (
     FrigateAuthError,
     FrigateClient,
@@ -24,13 +35,20 @@ examples:
   frigate-recap --day 2026-10-04                      recap one day, all cameras
   frigate-recap --day 2026-10-04 --camera front_door --min-score 0.7
   frigate-recap --day 2026-10-04 --plan               preview the render as JSON
-  frigate-recap --day 2026-10-04 --tz Europe/London --out /var/recaps
+  frigate-recap --day 2026-12-19 --source review --severity alert --max-clips 20 \\
+      --max-size-mb 45 --deliver-telegram --out /data
 
 environment:
-  FRIGATE_URL            server address (same as --base-url; required)
-  FRIGATE_API_KEY        sent as the x-api-key header (reverse-proxy auth)
-  FRIGATE_TOKEN          sent as "Authorization: Bearer ..." (Frigate login JWT)
-  FRIGATE_RECAP_FONT     TrueType font for the cards (same as --font)
+  FRIGATE_URL                 server address (same as --base-url; required)
+  FRIGATE_API_KEY             sent as the x-api-key header (reverse-proxy auth)
+  FRIGATE_TOKEN               sent as "Authorization: Bearer ..." (Frigate login JWT)
+  FRIGATE_RECAP_FONT          TrueType font for the cards (same as --font)
+  TELEGRAM_BOT_TOKEN          bot token for --deliver-telegram
+  TELEGRAM_CHAT_ID            target chat id for --deliver-telegram
+  TELEGRAM_API_BASE           optional Telegram Bot API base URL
+  DISCORD_WEBHOOK_URL         webhook URL for --deliver-discord
+  FRIGATE_RECAP_WEBHOOK_URL   fallback URL for --deliver-webhook
+  FRIGATE_RECAP_WEBHOOK_TOKEN optional bearer token for --deliver-webhook
 
 exit codes: 0 a recap was written, 1 an error, 2 auth failure or unreachable API
 """
@@ -54,6 +72,14 @@ def build_parser() -> argparse.ArgumentParser:
     )
 
     filters = parser.add_argument_group("narrow what goes in")
+    filters.add_argument(
+        "--source", choices=VALID_SOURCES, default="events",
+        help="Frigate API source: legacy events or review items (default: events)",
+    )
+    filters.add_argument(
+        "--severity", choices=VALID_SEVERITIES, default=None,
+        help="review severity filter (requires --source review; default: alert)",
+    )
     filters.add_argument("--camera", metavar="NAME", help="only this camera")
     filters.add_argument("--label", metavar="A,B", help="only these labels, comma separated")
     filters.add_argument("--zone", metavar="NAME", help="only events that entered this zone")
@@ -63,10 +89,18 @@ def build_parser() -> argparse.ArgumentParser:
         "--max-clip-seconds", type=float, default=DEFAULT_MAX_CLIP_SECONDS, metavar="SECONDS",
         help=f"cap each clip at this many seconds (default: {DEFAULT_MAX_CLIP_SECONDS:g})",
     )
+    filters.add_argument(
+        "--max-clips", type=int, metavar="N", default=None,
+        help="keep at most N clips, ranked by alert severity, score and duration",
+    )
 
     output = parser.add_argument_group("output")
     output.add_argument("--out", default=".", metavar="DIR",
                         help="directory for recap-<day>.mp4 and .json (default: current directory)")
+    output.add_argument(
+        "--max-size-mb", type=float, metavar="MB", default=None,
+        help="target maximum output size in MB (rate-controls final encode)",
+    )
     output.add_argument("--font", metavar="PATH", help="TrueType font for cards (default: auto-detect)")
     output.add_argument("--ffmpeg", default=os.environ.get("FRIGATE_RECAP_FFMPEG", "ffmpeg"),
                         metavar="PATH", help="ffmpeg binary (default: on PATH)")
@@ -79,6 +113,20 @@ def build_parser() -> argparse.ArgumentParser:
     output.add_argument(
         "--keep-work", action="store_true",
         help="keep the temporary render working directory (downloaded clips, cards, segments)",
+    )
+
+    delivery = parser.add_argument_group("delivery (opt-in, skipped under --plan)")
+    delivery.add_argument(
+        "--deliver-telegram", action="store_true",
+        help="send recap MP4 via Telegram Bot API ($TELEGRAM_BOT_TOKEN, $TELEGRAM_CHAT_ID)",
+    )
+    delivery.add_argument(
+        "--deliver-discord", action="store_true",
+        help="send recap MP4 via Discord webhook ($DISCORD_WEBHOOK_URL)",
+    )
+    delivery.add_argument(
+        "--deliver-webhook", nargs="?", const="", default=None, metavar="URL",
+        help="POST recap MP4 and summary to URL (or $FRIGATE_RECAP_WEBHOOK_URL)",
     )
 
     connection = parser.add_argument_group("connection")
@@ -112,11 +160,20 @@ def main(argv: list[str] | None = None) -> int:
     parser = build_parser()
     args = parser.parse_args(argv)
 
+    if args.source == "events" and args.severity is not None:
+        print("error: --severity can only be used with --source review", file=sys.stderr)
+        return 1
     if args.min_score is not None and not 0.0 <= args.min_score <= 1.0:
         print("error: --min-score must be between 0.0 and 1.0", file=sys.stderr)
         return 1
     if args.max_clip_seconds <= 0:
         print("error: --max-clip-seconds must be positive", file=sys.stderr)
+        return 1
+    if args.max_clips is not None and args.max_clips <= 0:
+        print("error: --max-clips must be a positive integer", file=sys.stderr)
+        return 1
+    if args.max_size_mb is not None and args.max_size_mb <= 0:
+        print("error: --max-size-mb must be positive", file=sys.stderr)
         return 1
 
     base_url = args.base_url or base_url_from_env()
@@ -127,7 +184,7 @@ def main(argv: list[str] | None = None) -> int:
 
     try:
         day = parse_day(args.day)
-        tz = resolve_tz(args.tz)
+        resolve_tz(args.tz)
     except ValueError as exc:
         print(f"error: {exc}", file=sys.stderr)
         return 1
@@ -137,17 +194,33 @@ def main(argv: list[str] | None = None) -> int:
         day=day,
         api_key=api_key_from_env(),
         bearer_token=bearer_from_env(),
+        source=args.source,
+        severity=args.severity,
         camera=args.camera,
         labels=_labels(args.label),
         zone=args.zone,
         min_score=args.min_score,
         max_clip_seconds=args.max_clip_seconds,
+        max_clips=args.max_clips,
+        max_size_mb=args.max_size_mb,
         out_dir=args.out,
         font_path=args.font,
         ffmpeg=args.ffmpeg,
         ffprobe=args.ffprobe,
         tz_name=args.tz,
+        deliver_telegram=args.deliver_telegram,
+        deliver_discord=args.deliver_discord,
+        deliver_webhook=args.deliver_webhook,
     )
+
+    if not args.plan:
+        try:
+            resolve_delivery_targets(
+                cfg.deliver_telegram, cfg.deliver_discord, cfg.deliver_webhook, strict=True
+            )
+        except DeliveryError as exc:
+            print(f"error: {exc}", file=sys.stderr)
+            return 1
 
     client = FrigateClient(cfg.base_url, cfg.api_key, cfg.bearer_token)
     try:
@@ -161,7 +234,7 @@ def main(argv: list[str] | None = None) -> int:
     except (FrigateAuthError, FrigateUnreachableError) as exc:
         print(str(exc), file=sys.stderr)
         return 2
-    except (FrigateError, RenderError, CardsError, ProbeError) as exc:
+    except (FrigateError, RenderError, CardsError, ProbeError, DeliveryError) as exc:
         print(f"error: {exc}", file=sys.stderr)
         return 1
     except KeyboardInterrupt:

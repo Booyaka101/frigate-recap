@@ -2,11 +2,13 @@
 from __future__ import annotations
 
 import json
+import math
 import subprocess
 from dataclasses import dataclass
 
 from .config import (
     AUDIO_BITRATE_BPS,
+    MAX_VIDEO_BITRATE_BPS,
     MIN_VIDEO_BITRATE_BPS,
     OUT_FPS,
     OUT_HEIGHT,
@@ -84,7 +86,7 @@ def compute_video_bitrate(
     Uses 92% of the byte budget to leave room for MP4 container overhead,
     subtracts audio bitrate, and clamps at a 250 kbps floor with a warning.
     """
-    if max_size_mb <= 0:
+    if not math.isfinite(max_size_mb) or max_size_mb <= 0:
         raise ValueError("max_size_mb must be positive")
     duration = max(expected_duration, 0.1)
     total_bps = (max_size_mb * 8.0 * 1024.0 * 1024.0 * SIZE_BUDGET_OVERHEAD) / duration
@@ -96,7 +98,7 @@ def compute_video_bitrate(
             f"{MIN_VIDEO_BITRATE_BPS // 1000} kbps floor (output may exceed target size)"
         )
         return MIN_VIDEO_BITRATE_BPS, warning
-    return raw_video_bps, None
+    return min(raw_video_bps, MAX_VIDEO_BITRATE_BPS), None
 
 
 def video_filter(extra: str | None = None) -> str:

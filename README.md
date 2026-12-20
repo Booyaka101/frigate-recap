@@ -132,7 +132,7 @@ Plan durations come from event metadata. Real Frigate clips include pre/post cap
 | Code | Meaning |
 |---|---|
 | 0 | A recap was written (even a quiet-day card, even with some clips skipped) |
-| 1 | Error: bad arguments, all clips failed, ffmpeg missing, unexpected response |
+| 1 | Error: bad arguments, ffmpeg missing, unexpected response, or delivery failure |
 | 2 | `auth failed: HTTP 401/403`, or the API is unreachable |
 
 ### A quiet day is not an error

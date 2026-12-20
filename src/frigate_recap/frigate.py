@@ -2,6 +2,8 @@
 from __future__ import annotations
 
 import math
+import os
+import threading
 import time
 from dataclasses import dataclass
 from urllib.parse import quote
@@ -98,7 +100,13 @@ def parse_retry_after(header: str | None, cap: float = 30.0) -> float | None:
 def _extract_genai_metadata(raw: dict, data: dict) -> tuple[str | None, str | None]:
     metadata = data.get("metadata") if isinstance(data.get("metadata"), dict) else {}
     title = _clean_text(metadata.get("title"))
-    description = _clean_text(data.get("description")) or _clean_text(raw.get("description"))
+    description = (
+        _clean_text(data.get("description"))
+        or _clean_text(metadata.get("shortSummary"))
+        or _clean_text(metadata.get("description"))
+        or _clean_text(metadata.get("scene"))
+        or _clean_text(raw.get("description"))
+    )
     return title, description
 
 
@@ -128,7 +136,7 @@ class RecapEvent:
 
     @classmethod
     def from_api(cls, raw: dict) -> "RecapEvent":
-        data = raw.get("data") or {}
+        data = raw.get("data") if isinstance(raw.get("data"), dict) else {}
         title, description = _extract_genai_metadata(raw, data)
         end_time = raw.get("end_time")
         score = data.get("score")
@@ -156,7 +164,7 @@ class RecapEvent:
 
     @classmethod
     def from_review(cls, raw: dict) -> "RecapEvent":
-        data = raw.get("data") or {}
+        data = raw.get("data") if isinstance(raw.get("data"), dict) else {}
         title, description = _extract_genai_metadata(raw, data)
         end_time = raw.get("end_time")
         severity = _clean_text(raw.get("severity"))
@@ -166,6 +174,7 @@ class RecapEvent:
         score = data.get("score")
         if score is None:
             score = data.get("top_score") if data.get("top_score") is not None else raw.get("score")
+        raw_has_clip = raw.get("has_clip")
         return cls(
             id=str(raw.get("id", "")),
             camera=str(raw.get("camera", "")),
@@ -173,7 +182,7 @@ class RecapEvent:
             zones=zones,
             start_time=float(raw.get("start_time") or 0.0),
             end_time=float(end_time) if end_time is not None else None,
-            has_clip=bool(raw.get("has_clip", True)),
+            has_clip=True if raw_has_clip is None else bool(raw_has_clip),
             has_snapshot=bool(raw.get("has_snapshot") or raw.get("thumb_path")),
             score=float(score) if score is not None else None,
             source="review",
@@ -295,6 +304,7 @@ class FrigateClient:
         )
         self._attempts = max(1, attempts)
         self._sleep = sleep
+        self._openapi_lock = threading.Lock()
         self._openapi_paths: dict | None = None
         self._clip_template: str | None = None
         self._review_clip_template: str | None = None
@@ -336,25 +346,29 @@ class FrigateClient:
         quietly falls back to the known template; this only catches drift.
         """
         if self._clip_template is None:
-            self._clip_template = self._resolve_template(
-                lambda p: p.endswith("/clip.mp4") and "{event_id}" in p,
-                CLIP_TEMPLATE,
-            )
+            with self._openapi_lock:
+                if self._clip_template is None:
+                    self._clip_template = self._resolve_template(
+                        lambda p: p.endswith("/clip.mp4") and "{event_id}" in p,
+                        CLIP_TEMPLATE,
+                    )
         return self._clip_template.format(event_id=quote(event_id, safe=""))
 
     def review_clip_url(self, camera: str, start_ts: float, end_ts: float) -> str:
         """Recording clip URL for a review segment, probed from OpenAPI with fallback."""
         if self._review_clip_template is None:
-            self._review_clip_template = self._resolve_template(
-                lambda p: (
-                    p.endswith("/clip.mp4")
-                    and ("{camera}" in p or "{camera_name}" in p)
-                    and "{start_ts}" in p
-                    and "{end_ts}" in p
-                ),
-                REVIEW_CLIP_TEMPLATE,
-                transform=lambda p: p.replace("{camera_name}", "{camera}"),
-            )
+            with self._openapi_lock:
+                if self._review_clip_template is None:
+                    self._review_clip_template = self._resolve_template(
+                        lambda p: (
+                            p.endswith("/clip.mp4")
+                            and ("{camera}" in p or "{camera_name}" in p)
+                            and "{start_ts}" in p
+                            and "{end_ts}" in p
+                        ),
+                        REVIEW_CLIP_TEMPLATE,
+                        transform=lambda p: p.replace("{camera_name}", "{camera}"),
+                    )
         return self._review_clip_template.format(
             camera=quote(camera, safe=""),
             start_ts=_format_ts(start_ts),
@@ -366,17 +380,13 @@ class FrigateClient:
             return self.review_clip_url(event.camera, event.start_time, event.end_time)
         return self.clip_url(event.id)
 
-    def _sleep_retry_after(self, resp: httpx.Response, attempt: int) -> None:
-        if attempt + 1 < self._attempts:
-            delay = parse_retry_after(resp.headers.get("retry-after"))
-            if delay is not None:
-                self._sleep(delay)
-
     def _get(self, path: str, params: dict | None = None) -> httpx.Response:
         last_error: Exception | None = None
+        next_delay: float | None = None
         for attempt in range(self._attempts):
             if attempt:
-                self._sleep(RETRY_BACKOFF_SECONDS * attempt)
+                self._sleep(next_delay if next_delay is not None else RETRY_BACKOFF_SECONDS * attempt)
+            next_delay = None
             try:
                 resp = self._client.get(path, params=params)
             except httpx.HTTPError as exc:
@@ -389,7 +399,8 @@ class FrigateClient:
                 return resp
             if resp.status_code == 429 or resp.status_code >= 500:
                 last_error = FrigateApiError(f"HTTP {resp.status_code} from {path}")
-                self._sleep_retry_after(resp, attempt)
+                if attempt + 1 < self._attempts:
+                    next_delay = parse_retry_after(resp.headers.get("retry-after"))
                 continue
             raise FrigateApiError(f"HTTP {resp.status_code} from {path}")
         if isinstance(last_error, FrigateApiError):
@@ -550,9 +561,11 @@ class FrigateClient:
     def _download_url(self, url: str, dest_path: str) -> bool:
         """Stream a clip URL to disk, retrying transient failures. False after retries."""
         last_error: Exception | None = None
+        next_delay: float | None = None
         for attempt in range(self._attempts):
             if attempt:
-                self._sleep(RETRY_BACKOFF_SECONDS * attempt)
+                self._sleep(next_delay if next_delay is not None else RETRY_BACKOFF_SECONDS * attempt)
+            next_delay = None
             try:
                 # identity: the Content-Length short-read check below compares
                 # raw bytes, which breaks if a proxy compresses the body
@@ -564,7 +577,8 @@ class FrigateClient:
                         break
                     if resp.status_code == 429 or resp.status_code >= 500:
                         last_error = FrigateApiError(f"HTTP {resp.status_code}")
-                        self._sleep_retry_after(resp, attempt)
+                        if attempt + 1 < self._attempts:
+                            next_delay = parse_retry_after(resp.headers.get("retry-after"))
                         continue
                     if resp.status_code >= 400:
                         last_error = FrigateApiError(f"HTTP {resp.status_code}")
@@ -577,7 +591,11 @@ class FrigateClient:
                     declared = resp.headers.get("content-length")
                     # A closed connection can pass Content-Length and deliver less;
                     # reads return short without raising, so compare instead.
-                    if declared is not None and written != int(declared):
+                    if declared is not None and declared.strip().isdigit() and written != int(declared.strip()):
+                        try:
+                            os.unlink(dest_path)
+                        except OSError:
+                            pass
                         last_error = FrigateApiError(
                             f"short read: got {written} of {declared} bytes"
                         )

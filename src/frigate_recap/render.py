@@ -22,7 +22,7 @@ from .config import (
     RecapConfig,
     TITLE_SECONDS,
 )
-
+from .deliver import DeliveryError, deliver_recap, resolve_delivery_targets
 from .frigate import (
     FrigateClient,
     FrigateError,
@@ -34,7 +34,7 @@ from .frigate import (
     SKIP_TOO_SHORT,
 )
 from .manifest import count_summary, filter_summary_rows
-from .normalize import ProbeError, normalize_command, probe_clip
+from .normalize import ProbeError, compute_video_bitrate, normalize_command, probe_clip
 
 
 class RenderError(Exception):
@@ -42,6 +42,18 @@ class RenderError(Exception):
 
 
 DOWNLOAD_WORKERS = 4
+CAPTION_MAX_CHARS = 60
+
+
+def _fetch_source_items(client: FrigateClient, cfg: RecapConfig) -> tuple[list[dict], str | None]:
+    window_start, window_end = cfg.window
+    if cfg.source == "review":
+        return client.reviews(
+            window_start, window_end, cfg.camera, cfg.labels, cfg.effective_severity
+        )
+    return client.events(
+        window_start, window_end, cfg.camera, cfg.labels, cfg.zone, cfg.min_score
+    )
 
 
 def _download_all(
@@ -60,7 +72,7 @@ def _download_all(
     with ThreadPoolExecutor(max_workers=workers) as pool:
         futures = {
             pool.submit(
-                client.download_clip, event.id,
+                client.download_event_clip, event,
                 str(workdir / f"clip_{index:04d}_{event.id}.mp4"),
             ): (index, event)
             for index, event in enumerate(included)
@@ -81,12 +93,44 @@ def _promote(staging_path: Path, out_path: Path) -> None:
         raise RenderError(f"cannot finalize {out_path.name} (file locked?): {exc}") from exc
 
 
-def lower_third(event: RecapEvent, tz=None) -> str:
+def sanitize_caption(text: str, max_chars: int = CAPTION_MAX_CHARS) -> str:
+    """Normalize a GenAI title/description or sub-label into a single line <= max_chars."""
+    single_line = "".join(" " if ord(ch) < 32 else ch for ch in text)
+    cleaned = " ".join(single_line.split())
+    if len(cleaned) <= max_chars:
+        return cleaned
+    if max_chars <= 3:
+        return cleaned[:max_chars]
+    return cleaned[: max_chars - 3].rstrip() + "..."
+
+
+def escape_drawtext(text: str) -> str:
+    """Escape ffmpeg drawtext special characters (\\, :, ', %)."""
+    return (
+        text.replace("\\", "\\\\")
+        .replace(":", "\\:")
+        .replace("'", "\\'")
+        .replace("%", "\\%")
+    )
+
+
+def lower_third(event: RecapEvent, tz=None, *, escape: bool = False) -> str:
     if tz is not None:
         when = datetime.fromtimestamp(event.start_time, tz=tz)
     else:
         when = datetime.fromtimestamp(event.start_time)
-    return f"{when:%H:%M} {event.camera} - {event.label}"
+    base = f"{when:%H:%M} {event.camera} - {event.label}"
+    raw_caption = (
+        event.title
+        or event.description
+        or (", ".join(event.sub_labels) if event.sub_labels else None)
+    )
+    if raw_caption:
+        caption = sanitize_caption(raw_caption)
+        text = f"{base} | {caption}" if caption else base
+    else:
+        text = base
+    return escape_drawtext(text) if escape else text
 
 
 def filter_summary_line(
@@ -94,10 +138,18 @@ def filter_summary_line(
     labels: tuple[str, ...],
     zone: str | None,
     min_score: float | None,
+    *,
+    source: str = "events",
+    severity: str | None = None,
+    max_clips: int | None = None,
 ) -> str | None:
     """One line naming the active filters, burned onto the title card so a
     filtered recap describes itself."""
     parts = []
+    if source == "review":
+        parts.append("source=review")
+        if severity and severity != "all":
+            parts.append(f"severity={severity}")
     if camera:
         parts.append(f"camera={camera}")
     if labels:
@@ -106,6 +158,8 @@ def filter_summary_line(
         parts.append(f"zone={zone}")
     if min_score is not None:
         parts.append(f"min_score={min_score:g}")
+    if max_clips is not None:
+        parts.append(f"max_clips={max_clips}")
     if not parts:
         return None
     return "filtered: " + ", ".join(parts)
@@ -135,6 +189,8 @@ class Segment:
                     "start_time": self.event.start_time,
                 }
             )
+            if self.event.severity is not None:
+                data["severity"] = self.event.severity
         return data
 
 
@@ -211,6 +267,7 @@ def drawtext_filter(font_path: str, textfile_path: str) -> str:
     return (
         f"drawtext=fontfile='{_escape_filter_path(font_path)}':"
         f"textfile='{_escape_filter_path(textfile_path)}':"
+        "expansion=none:"
         "fontcolor=white:fontsize=36:box=1:boxcolor=black@0.45:boxborderw=14:"
         "x=(w-text_w)/2:y=h-text_h-40"
     )
@@ -246,6 +303,9 @@ def ffmpeg_version(ffmpeg: str) -> str:
 def fetch_stats(client: FrigateClient, cfg: RecapConfig, included: list[RecapEvent]) -> dict:
     """Title-card stats. /api/events/summary is the source per the brief; the
     event list is the fallback when the endpoint errors."""
+    if cfg.source == "review":
+        cameras = len({event.camera for event in included})
+        return {"events": len(included), "cameras": cameras, "source": "review"}
     try:
         rows = client.event_summary()
         rows = filter_summary_rows(rows, cfg.window, cfg.camera, cfg.labels)
@@ -258,11 +318,18 @@ def fetch_stats(client: FrigateClient, cfg: RecapConfig, included: list[RecapEve
 
 def plan_recap(cfg: RecapConfig, client: FrigateClient) -> dict:
     """Dry run: fetches data, prints the exact render plan, writes nothing."""
-    window_start, window_end = cfg.window
-    raw_events, paging_note = client.events(
-        window_start, window_end, cfg.camera, cfg.labels, cfg.zone, cfg.min_score
+    raw_events, paging_note = _fetch_source_items(client, cfg)
+    included, skipped = select_events(
+        raw_events,
+        cfg.window,
+        cfg.camera,
+        cfg.labels,
+        cfg.zone,
+        cfg.min_score,
+        source=cfg.source,
+        severity=cfg.effective_severity,
+        max_clips=cfg.max_clips,
     )
-    included, skipped = select_events(raw_events, cfg.window, cfg.camera, cfg.labels, cfg.zone, cfg.min_score)
     stats = fetch_stats(client, cfg, included)
     segments, plan_skipped = plan_segments(
         included, cfg.max_clip_seconds, cfg.title_seconds, cfg.end_seconds, cfg.tz
@@ -270,30 +337,51 @@ def plan_recap(cfg: RecapConfig, client: FrigateClient) -> dict:
     skipped = skipped + plan_skipped
 
     durations = [segment.duration for segment in segments]
+    planned_duration = total_duration(durations, cfg.xfade_seconds)
     video_graph = audio_graph = None
     if len(segments) >= 2:
         video_graph, audio_graph = xfade_graphs(durations, cfg.xfade_seconds)
 
-    font = cards.resolve_font(cfg.font_path)
-    commands = _plan_commands(cfg, segments, video_graph, audio_graph, client)
+    video_bitrate_bps: int | None = None
+    bitrate_warning: str | None = None
+    if cfg.max_size_mb is not None and len(segments) >= 2:
+        video_bitrate_bps, bitrate_warning = compute_video_bitrate(
+            cfg.max_size_mb, planned_duration
+        )
 
-    return {
+    delivery_targets = resolve_delivery_targets(
+        cfg.deliver_telegram,
+        cfg.deliver_discord,
+        cfg.deliver_webhook,
+        strict=False,
+    )
+
+    font = cards.resolve_font(cfg.font_path)
+    commands = _plan_commands(
+        cfg, segments, video_graph, audio_graph, client, video_bitrate_bps=video_bitrate_bps
+    )
+
+    plan = {
         "tool_version": __version__,
         "day": cfg.day.isoformat(),
         "base_url": cfg.base_url,
         "filters": {
+            "source": cfg.source,
+            "severity": cfg.effective_severity,
             "camera": cfg.camera,
             "labels": list(cfg.labels),
             "zone": cfg.zone,
             "min_score": cfg.min_score,
             "max_clip_seconds": cfg.max_clip_seconds,
+            "max_clips": cfg.max_clips,
+            "max_size_mb": cfg.max_size_mb,
         },
         "stats": stats,
         "font": font,
         "segments": [segment.to_dict() for segment in segments],
         "xfade_seconds": cfg.xfade_seconds,
         "joins": max(0, len(segments) - 1),
-        "total_duration": round(total_duration(durations, cfg.xfade_seconds), 3),
+        "total_duration": round(planned_duration, 3),
         "skipped": [
             {"id": skip.event.id, "camera": skip.event.camera, "label": skip.event.label, "reason": skip.reason}
             for skip in skipped
@@ -305,18 +393,44 @@ def plan_recap(cfg: RecapConfig, client: FrigateClient) -> dict:
         "duration_basis": "event end-start from the API; rendered clips may run longer when pre/post capture applies",
         "note": "plan only: nothing was written and nothing was rendered",
     }
+    if video_bitrate_bps is not None:
+        plan["video_bitrate_bps"] = video_bitrate_bps
+    if bitrate_warning:
+        plan["bitrate_warning"] = bitrate_warning
+    if delivery_targets:
+        plan["delivery_targets"] = [t.label for t in delivery_targets]
+    return plan
 
 
-def final_command(ffmpeg: str, segment_paths, graph: str, out_path: str) -> list[str]:
+def final_command(
+    ffmpeg: str,
+    segment_paths,
+    graph: str,
+    out_path: str,
+    video_bitrate_bps: int | None = None,
+) -> list[str]:
     """Concat all segments with the xfade graph into the finished recap."""
     inputs: list[str] = []
     for path in segment_paths:
         inputs += ["-i", str(path)]
+    if video_bitrate_bps is not None:
+        kbps = max(250, int(video_bitrate_bps // 1000))
+        maxrate_k = int(round(kbps * 1.5))
+        bufsize_k = kbps * 2
+        video_args = [
+            "-c:v", "libx264", "-preset", "medium",
+            "-b:v", f"{kbps}k",
+            "-maxrate", f"{maxrate_k}k",
+            "-bufsize", f"{bufsize_k}k",
+            "-pix_fmt", "yuv420p",
+        ]
+    else:
+        video_args = ["-c:v", "libx264", "-preset", "medium", "-crf", "20", "-pix_fmt", "yuv420p"]
     return [
         ffmpeg, "-y", "-nostdin", "-v", "error", *inputs,
         "-filter_complex", graph,
         "-map", "[vout]", "-map", "[aout]",
-        "-c:v", "libx264", "-preset", "medium", "-crf", "20", "-pix_fmt", "yuv420p",
+        *video_args,
         "-c:a", "aac", "-b:a", "192k", "-ar", str(OUT_SAMPLE_RATE), "-ac", "2",
         "-movflags", "+faststart",
         # the staging name ends in .part, which ffmpeg cannot infer a muxer from
@@ -325,12 +439,20 @@ def final_command(ffmpeg: str, segment_paths, graph: str, out_path: str) -> list
     ]
 
 
-def _plan_commands(cfg: RecapConfig, segments: list[Segment], video_graph: str | None, audio_graph: str | None, client: FrigateClient) -> list[str]:
+def _plan_commands(
+    cfg: RecapConfig,
+    segments: list[Segment],
+    video_graph: str | None,
+    audio_graph: str | None,
+    client: FrigateClient,
+    *,
+    video_bitrate_bps: int | None = None,
+) -> list[str]:
     commands: list[str] = []
     work = "<workdir>"
     for index, segment in enumerate(segments):
         if segment.kind == "clip":
-            src = client.clip_url(segment.event.id)  # type: ignore[union-attr]
+            src = client.event_clip_url(segment.event)  # type: ignore[arg-type]
             dst = f"{work}/seg_{index:04d}.mp4"
             font = cards.resolve_font(cfg.font_path) or "<font>"
             textfile = f"{work}/lower_{index:04d}.txt"
@@ -343,7 +465,15 @@ def _plan_commands(cfg: RecapConfig, segments: list[Segment], video_graph: str |
     if video_graph:
         planned_paths = [f"{work}/seg_{index:04d}.mp4" for index in range(len(segments))]
         commands.append(
-            _display(final_command(cfg.ffmpeg, planned_paths, f"{video_graph};{audio_graph}", f"{work}/{cfg.video_name}"))
+            _display(
+                final_command(
+                    cfg.ffmpeg,
+                    planned_paths,
+                    f"{video_graph};{audio_graph}",
+                    f"{work}/{cfg.video_name}",
+                    video_bitrate_bps=video_bitrate_bps,
+                )
+            )
         )
     return commands
 
@@ -368,7 +498,16 @@ def render_recap(
     client: FrigateClient,
     log=print,
     keep_work: bool = False,
+    delivery_transport=None,
 ) -> dict:
+    # Preflight-validate delivery config before touching Frigate or ffmpeg.
+    delivery_targets = resolve_delivery_targets(
+        cfg.deliver_telegram,
+        cfg.deliver_discord,
+        cfg.deliver_webhook,
+        strict=True,
+    )
+
     out_dir = Path(cfg.out_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
     out_path = out_dir / cfg.video_name
@@ -378,14 +517,22 @@ def render_recap(
     staging_path = out_dir / f"{cfg.video_name}.part"
     manifest_path = out_dir / cfg.manifest_name
 
-    window_start, window_end = cfg.window
     started = time.monotonic()
     log(f"frigate-recap {__version__}  day {cfg.day.isoformat()}  server {cfg.base_url}")
-    raw_events, paging_note = client.events(
-        window_start, window_end, cfg.camera, cfg.labels, cfg.zone, cfg.min_score
+    raw_events, paging_note = _fetch_source_items(client, cfg)
+    included, skipped = select_events(
+        raw_events,
+        cfg.window,
+        cfg.camera,
+        cfg.labels,
+        cfg.zone,
+        cfg.min_score,
+        source=cfg.source,
+        severity=cfg.effective_severity,
+        max_clips=cfg.max_clips,
     )
-    included, skipped = select_events(raw_events, cfg.window, cfg.camera, cfg.labels, cfg.zone, cfg.min_score)
-    log(f"events: {len(raw_events)} fetched, {len(included)} usable, {len(skipped)} filtered out")
+    noun = "review items" if cfg.source == "review" else "events"
+    log(f"{noun}: {len(raw_events)} fetched, {len(included)} usable, {len(skipped)} filtered out")
 
     stats = fetch_stats(client, cfg, included)
     note = paging_note
@@ -400,7 +547,7 @@ def render_recap(
         end_png = workdir / "end.png"
 
         if not included:
-            log(f"no usable events; writing a {QUIET_SECONDS:.0f}s quiet-day card")
+            log(f"no usable {noun}; writing a {QUIET_SECONDS:.0f}s quiet-day card")
             cards.draw_quiet_card(str(title_png), cfg.day, font)
             _run(card_command(cfg.ffmpeg, str(title_png), str(staging_path), QUIET_SECONDS), "quiet-day card")
             final_duration = probe_clip(cfg.ffprobe, str(staging_path)).duration
@@ -409,7 +556,15 @@ def render_recap(
         else:
             cards.draw_title_card(
                 str(title_png), cfg.day, stats["events"], stats["cameras"], font,
-                filter_note=filter_summary_line(cfg.camera, cfg.labels, cfg.zone, cfg.min_score),
+                filter_note=filter_summary_line(
+                    cfg.camera,
+                    cfg.labels,
+                    cfg.zone,
+                    cfg.min_score,
+                    source=cfg.source,
+                    severity=cfg.effective_severity,
+                    max_clips=cfg.max_clips,
+                ),
             )
 
             segment_paths: list[Path] = []
@@ -434,8 +589,6 @@ def render_recap(
                     continue
 
                 text = lower_third(event, cfg.tz)
-                if "%{" in text:
-                    log(f"warning: lower third for {event.id} contains %{{; drawtext may treat it as text expansion")
                 textfile = workdir / f"lower_{index:04d}.txt"
                 textfile.write_text(text, encoding="utf-8", newline="\n")
                 extra = drawtext_filter(font, str(textfile))
@@ -479,6 +632,7 @@ def render_recap(
                 # Use the probed segment durations for the graph so the offsets
                 # match what is actually on disk, not what we asked for.
                 durations = [probe_clip(cfg.ffprobe, str(path)).duration for path in segment_paths]
+                expected_duration = total_duration(durations, cfg.xfade_seconds)
                 video_graph, audio_graph = xfade_graphs(durations, cfg.xfade_seconds)
                 graph = f"{video_graph};{audio_graph}"
                 # The *_script options were removed from newer ffmpeg; a plain
@@ -490,9 +644,26 @@ def render_recap(
                         "narrow the day with --camera, --label or --max-clip-seconds"
                     )
 
-                _run(final_command(cfg.ffmpeg, segment_paths, graph, str(staging_path)), "final concat")
+                video_bitrate_bps: int | None = None
+                if cfg.max_size_mb is not None:
+                    video_bitrate_bps, bitrate_warning = compute_video_bitrate(
+                        cfg.max_size_mb, expected_duration
+                    )
+                    if bitrate_warning:
+                        log(bitrate_warning)
+                        note = (note + "; " if note else "") + bitrate_warning
+
+                _run(
+                    final_command(
+                        cfg.ffmpeg,
+                        segment_paths,
+                        graph,
+                        str(staging_path),
+                        video_bitrate_bps=video_bitrate_bps,
+                    ),
+                    "final concat",
+                )
                 final_duration = probe_clip(cfg.ffprobe, str(staging_path)).duration
-                expected_duration = total_duration(durations, cfg.xfade_seconds)
                 _promote(staging_path, out_path)
 
         log(f"wrote {out_path} ({final_duration:.1f}s, stats source: {stats.get('source')})")
@@ -510,8 +681,23 @@ def render_recap(
             expected_duration=expected_duration,
             wall_seconds=elapsed,
         )
+
+        failed_targets: list[str] = []
+        if delivery_targets:
+            results = deliver_recap(
+                delivery_targets,
+                out_path,
+                manifest,
+                transport=delivery_transport,
+                log=log,
+            )
+            manifest["delivery"] = [r.to_dict() for r in results]
+            failed_targets = [r.target for r in results if not r.ok]
+
         manifest_mod.write(str(manifest_path), manifest)
         log(f"wrote {manifest_path}")
+        if failed_targets:
+            raise DeliveryError(f"delivery failed for {', '.join(failed_targets)}")
         log(f"done: {len(kept)} clips, {len(skipped)} skipped, {elapsed:.0f}s wall")
         return manifest
     finally:

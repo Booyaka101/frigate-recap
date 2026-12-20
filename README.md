@@ -42,7 +42,7 @@ $ git clone https://github.com/Booyaka101/frigate-recap
 $ cd frigate-recap
 $ uv sync            # or: pip install .
 $ uv run frigate-recap --version
-frigate-recap 0.1.0
+frigate-recap 0.2.0
 ```
 
 Or build the container, which needs nothing but Docker:
@@ -58,16 +58,31 @@ A release workflow publishes the image to `ghcr.io/booyaka101/frigate-recap` whe
 ## Usage
 
 ```
-frigate-recap --day YYYY-MM-DD [--camera NAME] [--label A,B] [--zone NAME]
-              [--min-score 0.7] [--max-clip-seconds 15] [--out DIR] [--plan]
-              [--tz ZONE] [--font PATH] [--base-url URL]
+frigate-recap --day YYYY-MM-DD [--source events|review] [--severity alert|detection|all]
+              [--camera NAME] [--label A,B] [--zone NAME] [--min-score 0.7]
+              [--max-clip-seconds 15] [--max-clips N] [--max-size-mb MB]
+              [--deliver-telegram] [--deliver-discord] [--deliver-webhook [URL]]
+              [--out DIR] [--plan] [--tz ZONE] [--font PATH] [--base-url URL]
 ```
 
 - `--day` is a local calendar day. Events belong to the day they **start** in, so an event from 23:59 to 00:05 lands in the day it began. Defaults to yesterday, which is what a cron job wants.
+- `--source` selects legacy `/api/events` (default) or Frigate's `/api/review` items (`--source review`). With `--source review`, `--severity` filters `alert` (default), `detection`, or `all`, and GenAI titles/descriptions or sub-labels are appended to lower thirds (`07:19 front_door - person | Delivery driver drops package`).
 - `--label a,b` takes a comma list. `--min-score` filters on `data.score`. `--zone` matches events that entered the zone.
 - `--max-clip-seconds` caps each clip (default 15). A clip shorter than the 0.4s crossfade window is skipped and reported.
+- `--max-clips N` caps the number of clips kept on busy days, ranking overflows by alert severity, score, and duration before restoring chronological order (dropped items are logged in `skipped` as `exceeded --max-clips budget`).
+- `--max-size-mb M` rate-controls the final concat encode to target a file-size ceiling (useful for Telegram's 50 MB bot limit or Discord webhooks), clamping video bitrate at a 250 kbps floor with a warning if the budget is too tight.
+- `--deliver-telegram`, `--deliver-discord`, and `--deliver-webhook [URL]` are composable opt-in delivery flags (disabled by default, skipped under `--plan`). Required environment variables are validated before rendering, secrets are redacted from logs/`--plan`/manifest, and the rendered MP4 is kept on disk even if delivery fails (exit 1).
 - `--tz` sets the IANA timezone for the day window and the lower-third clock. Default is the machine's own zone; containers usually want this flag (`--tz Europe/London`) or the `TZ` environment variable.
-- `--plan` prints the whole render as JSON and exits: segments, durations, lower thirds, the exact ffmpeg filter graphs, skipped reasons. It fetches data but writes nothing, renders nothing.
+- `--plan` prints the whole render as JSON and exits: segments, durations, lower thirds, the exact ffmpeg filter graphs, skipped reasons. It fetches data but writes nothing, renders nothing, and sends nothing.
+
+Example using Frigate Review alerts, GenAI lower thirds, clip and size budgeting, and Telegram delivery:
+
+```console
+$ export FRIGATE_URL=https://frigate.lan
+$ export TELEGRAM_BOT_TOKEN=... TELEGRAM_CHAT_ID=...
+$ frigate-recap --day 2026-12-19 --source review --severity alert \
+    --max-clips 20 --max-size-mb 45 --deliver-telegram --out /data
+```
 
 Before committing to a big render, look at what you would get:
 
@@ -142,6 +157,9 @@ Total duration = title 1.5 + sum of clip durations + end 1.5, minus 0.4 per join
 | `FRIGATE_TOKEN` | Sent as `Authorization: Bearer ...`, for Frigate's own login JWT (port 8971) |
 | `FRIGATE_RECAP_FONT` | TrueType font for the cards (or `--font`) |
 | `FRIGATE_RECAP_FFMPEG` / `FRIGATE_RECAP_FFPROBE` | Binary paths if not on `PATH` |
+| `TELEGRAM_BOT_TOKEN` / `TELEGRAM_CHAT_ID` | Required for `--deliver-telegram` (optional `TELEGRAM_API_BASE`) |
+| `DISCORD_WEBHOOK_URL` | Required for `--deliver-discord` |
+| `FRIGATE_RECAP_WEBHOOK_URL` / `FRIGATE_RECAP_WEBHOOK_TOKEN` | Fallback URL and optional bearer token for `--deliver-webhook` |
 
 Frigate's unauthenticated internal port (5000) needs no auth at all; the authenticated port (8971) wants `FRIGATE_TOKEN` from `POST /api/login`.
 
@@ -159,7 +177,7 @@ Progress goes to stdout, errors to stderr, one line each. A run never leaves a h
 - The title-card counts come from `/api/events/summary` and follow `--camera`/`--label` but not `--zone` (summary rows cannot be zone-filtered reliably).
 - Real Frigate clips include pre/post capture, so two events close together can share a little footage.
 - Servers that ignore `offset` paging cap a run at 500 events; the manifest carries a note when that happens.
-- A camera or label containing `%{` triggers drawtext's text expansion; the run logs a warning. Lower thirds are otherwise injected through `textfile=` and cannot break the filter graph.
+- Lower thirds are injected through `textfile=` with `expansion=none`, so GenAI descriptions containing `:`, `'`, `%`, `\`, or `%{` render safely without breaking the filter graph.
 
 ## Development
 
@@ -167,7 +185,7 @@ Progress goes to stdout, errors to stderr, one line each. A run never leaves a h
 $ uv sync --extra dev
 $ uv run pytest -q
 ..............
-46 passed
+91 passed
 ```
 
 The suite runs against a mock Frigate (FastAPI) with fixture events shaped like a real server's. End-to-end tests render real video with ffmpeg; they skip cleanly when ffmpeg is absent. CI runs the suite on Ubuntu and Windows and builds the image.

@@ -10,6 +10,9 @@ OUT_WIDTH = 1920
 OUT_HEIGHT = 1080
 OUT_FPS = 30
 OUT_SAMPLE_RATE = 48000
+AUDIO_BITRATE_BPS = 192_000
+MIN_VIDEO_BITRATE_BPS = 250_000
+SIZE_BUDGET_OVERHEAD = 0.92
 TITLE_SECONDS = 1.5
 END_SECONDS = 1.5
 QUIET_SECONDS = 5.0
@@ -17,6 +20,8 @@ XFADE_SECONDS = 0.4
 DEFAULT_MAX_CLIP_SECONDS = 15.0
 # A clip shorter than this cannot survive a crossfade at each end.
 MIN_CLIP_SECONDS = XFADE_SECONDS + 0.1
+VALID_SOURCES = ("events", "review")
+VALID_SEVERITIES = ("alert", "detection", "all")
 
 
 def parse_day(value: str) -> date:
@@ -56,11 +61,15 @@ class RecapConfig:
     day: date
     api_key: str | None = None
     bearer_token: str | None = None
+    source: str = "events"
+    severity: str | None = None
     camera: str | None = None
     labels: tuple[str, ...] = ()
     zone: str | None = None
     min_score: float | None = None
     max_clip_seconds: float = DEFAULT_MAX_CLIP_SECONDS
+    max_clips: int | None = None
+    max_size_mb: float | None = None
     out_dir: str = "."
     font_path: str | None = None
     ffmpeg: str = "ffmpeg"
@@ -69,6 +78,15 @@ class RecapConfig:
     end_seconds: float = END_SECONDS
     xfade_seconds: float = XFADE_SECONDS
     tz_name: str | None = None
+    deliver_telegram: bool = False
+    deliver_discord: bool = False
+    deliver_webhook: str | None = None
+
+    @property
+    def effective_severity(self) -> str | None:
+        if self.source != "review":
+            return None
+        return self.severity or "alert"
 
     @property
     def tz(self):

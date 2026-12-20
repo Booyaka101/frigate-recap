@@ -42,7 +42,7 @@ $ git clone https://github.com/Booyaka101/frigate-recap
 $ cd frigate-recap
 $ uv sync            # or: pip install .
 $ uv run frigate-recap --version
-frigate-recap 0.2.0
+frigate-recap 0.2.1
 ```
 
 Or build the container, which needs nothing but Docker:
@@ -185,7 +185,7 @@ Progress goes to stdout, errors to stderr, one line each. A run never leaves a h
 $ uv sync --extra dev
 $ uv run pytest -q
 ..............
-91 passed
+99 passed
 ```
 
 The suite runs against a mock Frigate (FastAPI) with fixture events shaped like a real server's. End-to-end tests render real video with ffmpeg; they skip cleanly when ffmpeg is absent. CI runs the suite on Ubuntu and Windows and builds the image.

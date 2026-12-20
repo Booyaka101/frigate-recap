@@ -1,5 +1,36 @@
 # Changelog
 
+## 0.2.0 - 2026-12-20
+
+Frigate Review API, GenAI captions, clip and file-size budgeting, and opt-in chat delivery.
+
+- Review API source (`--source review`, `--severity {alert,detection,all}`, default `alert`):
+  queries `GET /api/review` with pagination, parses `data.objects`, `data.zones`,
+  `data.metadata.title`, `data.description`, and `data.sub_labels`, probes OpenAPI
+  for `/api/{camera}/start/{start_ts}/end/{end_ts}/clip.mp4` with graceful fallback,
+  and downloads clips with existing 429/5xx retries and `Accept-Encoding: identity`.
+  Passing `--severity` with the default `--source events` exits 1 with a clear error.
+- Legacy `/api/events` items now also parse `description` and `sub_label` metadata.
+- GenAI lower thirds: `lower_third()` appends a sanitized single-line GenAI title,
+  description, or sub-label truncated to 60 characters (`07:19 front_door - person | Delivery driver drops package`).
+  `drawtext_filter()` sets `expansion=none` and `escape_drawtext()` escapes ffmpeg
+  drawtext special characters (`:`, `'`, `%`, `\`).
+- Clip and size budgeting:
+  - `--max-clips N` ranks overflows by `(severity == 'alert', score or 0.0, duration or 0.0)`,
+    keeps the top N, restores chronological `(start_time, id)` order, and records
+    drops in `skipped` as `exceeded --max-clips budget`.
+  - `--max-size-mb M` computes target video bitrate from
+    `M * 8 * 1024 * 1024 * 0.92 / expected_duration` minus audio bitrate (250 kbps
+    floor with warning) and passes `-b:v`, `-maxrate` (1.5x), and `-bufsize` (2x)
+    on the final concat encode.
+- Opt-in zero-extra-dep delivery over `httpx` (disabled by default, skipped under `--plan`):
+  `--deliver-telegram` (`TELEGRAM_BOT_TOKEN`, `TELEGRAM_CHAT_ID`, optional `TELEGRAM_API_BASE`),
+  `--deliver-discord` (`DISCORD_WEBHOOK_URL`), and `--deliver-webhook [URL]`
+  (`FRIGATE_RECAP_WEBHOOK_URL`, optional `FRIGATE_RECAP_WEBHOOK_TOKEN` bearer auth).
+  Preflight-validates required env vars before rendering, retries 429/5xx with backoff,
+  redacts secrets from logs, `--plan`, and manifest, records `delivery` results in
+  the manifest, and keeps the rendered MP4 on disk before exiting 1 if delivery fails.
+
 ## 0.1.3 - 2026-10-05
 
 UI/UX pass: the help text, the console output and the cards.

@@ -4,14 +4,14 @@ version = "0.2.1"
 description = "Turn one day of Frigate NVR events into a single digest MP4"
 readme = "README.md"
 requires-python = ">=3.12"
-license = { text = "MIT" }
-authors = [{ name = "Booyaka101" }]
+license = { text = "AGPL-3.0-or-later" }
+authors = [{ name = "Christo Bosch", email = "cbosch101@gmail.com" }]
 keywords = ["frigate", "nvr", "cctv", "home-assistant", "ffmpeg", "recap", "timelapse"]
 classifiers = [
   "Development Status :: 4 - Beta",
   "Environment :: Console",
   "Intended Audience :: End Users/Desktop",
-  "License :: OSI Approved :: MIT License",
+  "License :: OSI Approved :: GNU Affero General Public License v3 or later (AGPLv3+)",
   "Operating System :: OS Independent",
   "Programming Language :: Python :: 3 :: Only",
   "Programming Language :: Python :: 3.12",

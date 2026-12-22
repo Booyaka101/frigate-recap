@@ -27,7 +27,7 @@
   <a href="https://github.com/Booyaka101/frigate-recap/releases/latest"><img alt="Release" src="https://img.shields.io/github/v/release/Booyaka101/frigate-recap?style=flat-square&label=release&labelColor=181816&color=c24d2c"></a>
   <a href="https://pypi.org/project/frigate-recap/"><img alt="PyPI" src="https://img.shields.io/pypi/v/frigate-recap?style=flat-square&label=pypi&labelColor=181816&color=c24d2c"></a>
   <a href="pyproject.toml"><img alt="Python 3.12+" src="https://img.shields.io/badge/python-3.12%2B-5c5a54?style=flat-square&labelColor=181816"></a>
-  <a href="LICENSE"><img alt="MIT License" src="https://img.shields.io/badge/license-MIT-5c5a54?style=flat-square&labelColor=181816"></a>
+  <a href="LICENSE"><img alt="License: AGPL-3.0" src="https://img.shields.io/badge/license-AGPL--3.0-5c5a54?style=flat-square&labelColor=181816"></a>
 </p>
 
 <p align="center">
@@ -329,4 +329,12 @@ If your problem is disk space rather than review time, [frigate-tier](https://gi
 
 ## License
 
-MIT. Frigate itself is unrelated to this project; this tool only speaks its HTTP API.
+Dual-licensed under GNU AGPL-3.0-or-later ([LICENSE](LICENSE)) and a Commercial License.
+
+Copyright (c) 2026 Christo Bosch (Booyaka101).
+
+Previously published MIT releases remain available under MIT. Changes on `main` and future releases are licensed under AGPL-3.0-or-later unless covered by a commercial license.
+
+For commercial licensing inquiries, contact `cbosch101@gmail.com`.
+
+Frigate itself is unrelated to this project; this tool only speaks its HTTP API.

@@ -2,7 +2,7 @@
   "title": "frigate-recap",
   "repo_slug": "frigate-recap",
   "category": "NVR / VIDEO DIGEST",
-  "meta_right": "v0.2.1 · PYTHON 3.12 · MIT",
+  "meta_right": "v0.2.1 · PYTHON 3.12 · AGPL-3.0",
   "tagline": "Turn one day of Frigate NVR events into a single 1080p30 digest MP4 with lower thirds and crossfades.",
   "schematic": "media",
   "status": "ok",
@@ -10,7 +10,7 @@
     ["OUTPUT", "1080p 30fps MP4"],
     ["FRIGATE", "v0.14 - v0.18"],
     ["TESTS", "99 pytest passed"],
-    ["LICENSE", "MIT · Python 3.12+"]
+    ["LICENSE", "AGPL-3.0 · Python 3.12+"]
   ],
   "buttons": [
     {"label": "QUICK START", "primary": true},

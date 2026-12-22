@@ -18,7 +18,7 @@ WORKDIR /recaps
 LABEL org.opencontainers.image.title="frigate-recap" \
       org.opencontainers.image.description="Turn one day of Frigate NVR events into a single digest MP4" \
       org.opencontainers.image.source="https://github.com/Booyaka101/frigate-recap" \
-      org.opencontainers.image.licenses="MIT"
+      org.opencontainers.image.licenses="AGPL-3.0-or-later"
 
 ENTRYPOINT ["frigate-recap"]
 CMD ["--help"]

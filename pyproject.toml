@@ -38,6 +38,7 @@ Repository = "https://github.com/Booyaka101/frigate-recap"
 Issues = "https://github.com/Booyaka101/frigate-recap/issues"
 Changelog = "https://github.com/Booyaka101/frigate-recap/blob/main/CHANGELOG.md"
 "Origin request" = "https://github.com/blakeblackshear/frigate/issues/54"
+Sponsor = "https://github.com/sponsors/Booyaka101"
 
 [build-system]
 requires = ["hatchling"]

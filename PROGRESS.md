@@ -1,5 +1,49 @@
 # PROGRESS: frigate-recap
 
+## State: v0.3.0 COMPLETE (2026-12-27)
+
+### Phase 0 verification (2026-12-27, re-fetched live)
+
+| Resource | Claim | Status |
+|---|---|---|
+| `docs.frigate.video/configuration/hardware_acceleration_video/` (note: `/configuration/hardware_acceleration/` returns 404; canonical page is `hardware_acceleration_video/`) and `docs.frigate.video/frigate/installation/` | VAAPI (`/dev/dri/renderD128`), Intel QSV, NVIDIA NVENC device mapping and FFmpeg encoder conventions | VERIFIED (200 OK; `iHD`/`i965` VAAPI, `preset-intel-qsv-*`, `preset-nvidia`, `/dev/dri/renderD128` Docker mapping confirmed) |
+| `github.com/blakeblackshear/frigate/releases` (`v0.18.0`) & PR `#22597` (`frigate/api/media.py`) | `GET /api/review/{review_id}/clip.mp4` review-item clip retrieval | VERIFIED (PR #22597 merged; v0.18.0 release notes confirm review clips by review item ID; live `demo.frigate.video` running `0.18.4-e078001` advertises `/review/{review_id}/clip.mp4` in `/api/openapi.json`) |
+| Cost model | Zero paid APIs, accounts, or hosting | VERIFIED (100% local Python + FFmpeg + self-hosted Frigate HTTP API) |
+
+### Shipped in v0.3.0
+- Hardware-accelerated video encoding (`normalize.py`, `config.py`, `render.py`, `cli.py`, `manifest.py`):
+  - `--hwaccel {none,auto,vaapi,nvenc,qsv,videotoolbox}` (`FRIGATE_RECAP_HWACCEL`, default `none`) and `--vaapi-device PATH` (`FRIGATE_RECAP_VAAPI_DEVICE`, default `/dev/dri/renderD128`, rejecting empty strings and control characters).
+  - `VideoEncoder` + `probe_hwaccel()` with 1-frame null-output probe (`256x256`, 10s timeout; empirically discovered that real NVIDIA NVENC rejects `128x128` below its 145px minimum frame dimension). Platform probe order (`Linux: nvenc/vaapi/qsv`, `Darwin: videotoolbox`, `Windows: nvenc/qsv`) with clean `libx264` fallback + single-line log note in `auto`, and fast `RenderError` naming the root-cause probe stderr line in explicit modes.
+  - Per-encoder FFmpeg args across `card_command()`, `normalize_command()`, and `final_command()`, including VAAPI `-vaapi_device` before inputs, `,format=nv12,hwupload` after software `drawtext` and `xfade` (`[vout]`), omitting `-pix_fmt yuv420p` for VAAPI, and translating `--max-size-mb` rate-control flags cleanly per encoder.
+  - `encoder` and `hwaccel_requested` recorded in both `--plan` JSON and `recap-*.json` manifests.
+  - `--hwdecode` (`FRIGATE_RECAP_HWDECODE=1`) probes GPU scaling (`scale_cuda` / `scale_vaapi`) + `hwdownload,format=nv12` before software `drawtext`, with automatic per-clip fallback to software decode on incompatible inputs.
+- Multi-day digest ranges, intraday windows, and camera splits (`config.py`, `cli.py`, `cards.py`, `render.py`, `manifest.py`, `deliver.py`):
+  - `--from YYYY-MM-DD` / `--to YYYY-MM-DD` (inclusive local calendar days, max 31 days) and `--days N` (last N completed local days ending yesterday, 1..31), mutually exclusive with `--day`, DST-accurate window boundaries (`23h`/`25h` transition days).
+  - `--since HH:MM` / `--until HH:MM` intraday windows (wrapping overnight on single-day runs when `since > until`, and filtering local time-of-day across multi-day runs).
+  - `--split-by-camera` renders per-camera `recap-<date>-<camera>.mp4` / `.json` files from a single API fetch.
+  - Multi-day outputs named `recap-<start>_to_<end>.mp4` / `.json`, title cards auto-fitted to `<start> to <end>`, `MM-DD HH:MM` lower thirds, and `date_range` manifest metadata. Single-day runs preserve exact existing behavior.
+- Pre-capture overlap trimming (`--trim-overlaps`, `--pre-capture-seconds`):
+  - Trims duplicated pre-capture and overlapping footage between consecutive clips on the same camera, capping assumed pre-capture to each clip's actual extra duration on disk, skipping fully subsumed clips, and recording `trim_start_seconds`.
+- Snapshot Ken Burns fallback (`--snapshot-fallback`, `--snapshot-seconds`):
+  - Fetches OpenAPI-discovered snapshots (`/api/events/{event_id}/snapshot.jpg` or review recording snapshot), validates with Pillow, renders 1080p30 Ken Burns `zoompan` segments with lower thirds and silent audio, and marks `"media": "snapshot"` in the manifest.
+- MQTT 3.1.1 manifest publishing & Home Assistant add-on packaging (`mqtt.py`, `repository.yaml`, `addon/frigate_recap/*`):
+  - Zero-dependency stdlib TCP/TLS MQTT 3.1.1 publisher with auth, QoS 1 PUBACK confirmation, retain flag, secret redaction, and Home Assistant MQTT Discovery sensor payloads (`--mqtt-ha-discovery`).
+  - Home Assistant Supervisor add-on repository (`repository.yaml` + `addon/frigate_recap/{config.yaml,build.yaml,Dockerfile,run.sh,DOCS.md}`) with Supervisor MQTT service auto-discovery, `/media/frigate-recap` output, and cron scheduling.
+- Frigate 0.18 OpenAPI review-clip route discovery (`frigate.py`):
+  - `review_clip_url()` / `event_clip_url()` prefer `/api/review/{review_id}/clip.mp4` (or equivalent `{id}` review clip template) when OpenAPI advertises it, seamlessly falling back to `/api/{camera}/start/{start_ts}/end/{end_ts}/clip.mp4` on 0.14-0.17 or missing OpenAPI.
+
+### Verified working (v0.3.0)
+- Live end-to-end render against `https://demo.frigate.video` (Frigate `0.18.4-e078001`): `--days 2 --tz UTC --source review --severity all --hwaccel auto --max-clips 4 --max-clip-seconds 3 --max-size-mb 20` discovered `/api/review/{review_id}/clip.mp4` from live OpenAPI, encoded on real GPU (`h264_nvenc`, verified in `ffprobe` stream encoder tag), produced `recap-2026-12-25_to_2026-12-26.mp4` (13.0s, 1920x1080 30fps, AAC 48k stereo) + JSON manifest, and visually verified multi-day `title.png` and `end.png`.
+- Full combined E2E test verified real CUDA `--hwaccel auto --hwdecode` (`scale_cuda`), `--trim-overlaps`, intraday `--since`/`--until`, `--split-by-camera`, `--snapshot-fallback` Ken Burns `zoompan`, and real loopback TCP MQTT 3.1.1 + Home Assistant Discovery.
+- Full test suite: 145 passed (`uv run pytest -v`).
+- Clone check (`difflib` across all `src/frigate_recap/*.py` function pairs): all pairs below 0.60.
+- Clean packaging verification: wheel + sdist built (excluding `addon/` and `repository.yaml`) and installed into a clean venv (`frigate-recap --version` -> `0.3.0`).
+
+### Next steps
+- Validate Docker VAAPI `--hwaccel vaapi --hwdecode` on a real Linux Intel/AMD host with `/dev/dri/renderD128`.
+- Optional background music bed with auto-ducking and night-mode speed ramp.
+- Static HTML/gh-pages archive index generated from accumulated `recap-*.json` manifests.
+
 ## Phase 0 verification (2026-10-05, all re-fetched live this session)
 
 | Resource | Claim | Status |

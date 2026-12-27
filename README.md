@@ -10,10 +10,10 @@
     <source media="(prefers-color-scheme: light)" srcset=".github/assets/btn-1-light.svg">
     <img alt="Quick Start" src=".github/assets/btn-1-light.svg" height="34">
   </picture></a>&nbsp;
-  <a href="https://github.com/Booyaka101/frigate-recap/releases/tag/v0.2.1"><picture>
+  <a href="https://github.com/Booyaka101/frigate-recap/releases/tag/v0.3.0"><picture>
     <source media="(prefers-color-scheme: dark)" srcset=".github/assets/btn-2-dark.svg">
     <source media="(prefers-color-scheme: light)" srcset=".github/assets/btn-2-light.svg">
-    <img alt="Release v0.2.1" src=".github/assets/btn-2-light.svg" height="34">
+    <img alt="Release v0.3.0" src=".github/assets/btn-2-light.svg" height="34">
   </picture></a>&nbsp;
   <a href="#docker"><picture>
     <source media="(prefers-color-scheme: dark)" srcset=".github/assets/btn-3-dark.svg">
@@ -39,7 +39,7 @@
   <a href="#companion-tool">Companion</a>
 </p>
 
-Turn one day of [Frigate](https://frigate.video) NVR events into a single digest MP4: a title card, every event clip normalized to 1080p30 and burned with a `HH:MM camera - label` lower third, crossfades between clips, and a stats end card. Built to run from cron.
+Turn one or more days of [Frigate](https://frigate.video) NVR events into a single digest MP4: a title card, every event clip normalized to 1080p30 and burned with a lower third (`HH:MM camera - label` for single days, `MM-DD HH:MM camera - label` for multi-day digests), crossfades between clips, and a stats end card. Built to run from cron, with optional verified GPU encoding (`--hwaccel auto`).
 
 Frigate records each detection as its own short clip, with no built-in way to review a full day as one video. That feature has been requested since [2019](https://github.com/blakeblackshear/frigate/issues/54) ("Something like this would be incredible." is the maintainer's own words on the pinned issue), came up again in [2026](https://github.com/blakeblackshear/frigate/issues/23886), and the maintainers' answer has been that it belongs in [a separate repo that uses the API](https://github.com/blakeblackshear/frigate/discussions/7519). That is this repo.
 
@@ -82,7 +82,7 @@ That is real footage from Frigate's public demo instance, rendered by this tool.
 
 - Python 3.12+
 - `ffmpeg` and `ffprobe` on `PATH` (Debian/Ubuntu: `apt install ffmpeg`, macOS: `brew install ffmpeg`, Windows: `winget install Gyan.FFmpeg`). The Docker image includes them.
-- A Frigate server, 0.14 through 0.18. The clip route is confirmed against the server's own OpenAPI (`/api/openapi.json`, falling back to `/openapi.json`) before the first download, so point releases that move it keep working.
+- A Frigate server, 0.14 through 0.18. Clip routes are confirmed against the server's own OpenAPI (`/api/openapi.json`, falling back to `/openapi.json`) before the first download, automatically using Frigate 0.18's `/api/review/{review_id}/clip.mp4` endpoint when present and falling back to `/api/{camera}/start/{start_ts}/end/{end_ts}/clip.mp4` on 0.14-0.17.
 
 Install from source with `uv` (or `pip install frigate-recap` / `pip install .`):
 
@@ -91,7 +91,7 @@ $ git clone https://github.com/Booyaka101/frigate-recap
 $ cd frigate-recap
 $ uv sync            # or: pip install .
 $ uv run frigate-recap --version
-frigate-recap 0.2.1
+frigate-recap 0.3.0
 ```
 
 Try it against Frigate's public demo instance (the demo keeps a few days of footage, so pick a recent day):
@@ -104,13 +104,13 @@ wrote recaps/recap-2026-10-04.mp4 (23.4s, stats source: summary)
 done: 8 clips, 0 skipped, 18s wall
 ```
 
-Example using Frigate Review alerts, GenAI lower thirds, clip and size budgeting, and Telegram delivery:
+Example using a 7-day Frigate Review alert digest, GPU encoding (`--hwaccel auto`), clip and size budgeting, and Telegram delivery:
 
 ```console
 $ export FRIGATE_URL=https://frigate.lan
 $ export TELEGRAM_BOT_TOKEN=... TELEGRAM_CHAT_ID=...
-$ frigate-recap --day 2026-12-19 --source review --severity alert \
-    --max-clips 20 --max-size-mb 45 --deliver-telegram --out /data
+$ frigate-recap --days 7 --source review --severity alert --hwaccel auto \
+    --max-clips 30 --max-size-mb 45 --deliver-telegram --out /data
 ```
 
 ### Docker
@@ -123,7 +123,28 @@ $ docker run --rm -e FRIGATE_URL=https://frigate.lan -e TZ=Europe/London \
     -v "$PWD/recaps:/data" frigate-recap --day 2026-10-04 --out /data
 ```
 
+For VAAPI hardware encoding on Intel or AMD Linux hosts, pass the DRM render node and add the host `render` group GID (the container runs as non-root user `recap`, UID 1000, so it needs group access to `/dev/dri/renderD128`):
+
+```console
+$ docker run --rm \
+    --device /dev/dri/renderD128:/dev/dri/renderD128 \
+    --group-add "$(getent group render | cut -d: -f3)" \
+    -e FRIGATE_URL=https://frigate.lan -e TZ=Europe/London \
+    -v "$PWD/recaps:/data" \
+    frigate-recap --days 7 --source review --hwaccel auto --out /data
+```
+
+The default `python:3.12-slim` image keeps size down by omitting GPU userspace drivers. For VAAPI inside Docker, extend the image with your GPU's VAAPI driver package (`intel-media-va-driver` for Intel Gen 6+, `i965-va-driver` for older Intel Gen 1-5, or `mesa-va-drivers` for AMD Radeon), or run with `--hwaccel auto` to fall back cleanly to `libx264` when no hardware driver is installed. For NVIDIA GPUs, use the NVIDIA Container Toolkit (`--gpus all`) with an NVENC-enabled FFmpeg build. See Frigate's [hardware acceleration guide](https://docs.frigate.video/configuration/hardware_acceleration_video/) for host driver details.
+
 The release workflow publishes container images to `ghcr.io/booyaka101/frigate-recap` when a version tag is pushed.
+
+### Home Assistant Add-on
+
+This repository doubles as a Home Assistant Supervisor add-on repository (`repository.yaml` + `addon/frigate_recap/`). To install it in Home Assistant:
+
+1. Open **Settings -> Add-ons -> Add-on Store -> Repositories** and add `https://github.com/Booyaka101/frigate-recap`.
+2. Install **Frigate Recap**, set `frigate_url` (e.g. `http://ccab4aaf-frigate:5000`), and start it.
+3. Finished MP4s land in `/media/frigate-recap` (playable directly in Home Assistant's Media Browser), and with `mqtt_enabled: true` + `mqtt_ha_discovery: true` the add-on auto-discovers Home Assistant's Mosquitto broker and publishes a `Frigate Recap` sensor entity (`sensor.frigate_recap_last_recap`).
 
 ### Cron
 
@@ -164,12 +185,14 @@ A day with no events is not an error: `frigate-recap` still writes `recap-YYYY-M
 
 ## Output
 
-`--out` receives `recap-YYYY-MM-DD.mp4` and `recap-YYYY-MM-DD.json`. The manifest records every included event (id, camera, label, zones, times, score), every skipped item with a reason (`has_clip false`, `event still in progress`, `clip download failed after retries`, `exceeded --max-clips budget`, ...), per-camera counts, the stats source, delivery results, wall time, and the ffmpeg version:
+`--out` receives `recap-YYYY-MM-DD.mp4` and `recap-YYYY-MM-DD.json` (or `recap-<start>_to_<end>.mp4` and `.json` when spanning multiple days). The manifest records `encoder`, `hwaccel_requested`, every included event (id, camera, label, zones, times, score), every skipped item with a reason (`has_clip false`, `event still in progress`, `clip download failed after retries`, `exceeded --max-clips budget`, ...), per-camera counts, the stats source, delivery results, wall time, and the ffmpeg version:
 
 ```json
 {
   "day": "2026-10-04",
   "timezone": "local",
+  "encoder": "libx264",
+  "hwaccel_requested": "none",
   "stats": {"events": 3, "cameras": 3, "source": "summary"},
   "included": [
     {"id": "1791382353.012345-abc123", "camera": "front_door", "label": "person",
@@ -223,16 +246,31 @@ A day with no events is not an error: `frigate-recap` still writes `recap-YYYY-M
 <summary><strong>CLI flags and options</strong></summary>
 
 ```
-frigate-recap --day YYYY-MM-DD [--source events|review] [--severity alert|detection|all]
-              [--camera NAME] [--label A,B] [--zone NAME] [--min-score 0.7]
-              [--max-clip-seconds 15] [--max-clips N] [--max-size-mb MB]
+frigate-recap [--day YYYY-MM-DD | --from YYYY-MM-DD --to YYYY-MM-DD | --days N]
+              [--since HH:MM] [--until HH:MM]
+              [--source events|review] [--severity alert|detection|all]
+              [--camera NAME] [--split-by-camera] [--label A,B] [--zone NAME]
+              [--min-score 0.7] [--max-clip-seconds 15] [--max-clips N]
+              [--trim-overlaps] [--pre-capture-seconds 5]
+              [--snapshot-fallback] [--snapshot-seconds 3]
+              [--max-size-mb MB] [--hwaccel none|auto|vaapi|nvenc|qsv|videotoolbox]
+              [--hwdecode] [--vaapi-device PATH]
               [--deliver-telegram] [--deliver-discord] [--deliver-webhook [URL]]
+              [--mqtt-broker HOST[:PORT]] [--mqtt-topic TOPIC] [--mqtt-retain]
+              [--mqtt-ha-discovery]
               [--out DIR] [--plan] [--keep-work] [--tz ZONE]
               [--font PATH] [--ffmpeg PATH] [--ffprobe PATH] [--base-url URL]
 ```
 
-- `--day` is a local calendar day. Events belong to the day they **start** in, so an event from 23:59 to 00:05 lands in the day it began. Defaults to yesterday, which is what a cron job wants.
-- `--source` selects legacy `/api/events` (default) or Frigate's `/api/review` items (`--source review`). With `--source review`, `--severity` filters `alert` (default), `detection`, or `all`, and GenAI titles/descriptions or sub-labels are appended to lower thirds (`07:19 front_door - person | Delivery driver drops package`). Passing `--severity` with `--source events` exits `1`.
+- `--day` is a single local calendar day. Events belong to the day they **start** in, so an event from 23:59 to 00:05 lands in the day it began. Defaults to yesterday, which is what a cron job wants.
+- `--from YYYY-MM-DD` and `--to YYYY-MM-DD` recap an inclusive range of up to 31 local calendar days (DST-aware). `--days N` recaps the last `N` completed local days ending yesterday (`1` to `31`). Both are mutually exclusive with `--day`. Multi-day runs write `recap-<start>_to_<end>.mp4` / `.json`, show `<start> to <end>` on the title card, and prefix lower thirds with `MM-DD HH:MM`.
+- `--since HH:MM` and `--until HH:MM` narrow a recap to an intraday window (also accepting `HH:MM:SS`). On a single day, `--since 22:00 --until 06:00` wraps overnight into the next morning; on multi-day runs it filters each day's events by local time of day.
+- `--source` selects legacy `/api/events` (default) or Frigate's `/api/review` items (`--source review`). With `--source review`, `--severity` filters `alert` (default), `detection`, or `all`, Frigate 0.18's `/api/review/{review_id}/clip.mp4` route is used automatically when OpenAPI advertises it (falling back to `/api/{camera}/start/{start_ts}/end/{end_ts}/clip.mp4` on 0.14-0.17), and GenAI titles/descriptions or sub-labels are appended to lower thirds (`07:19 front_door - person | Delivery driver drops package`). Passing `--severity` with `--source events` exits `1`.
+- `--hwaccel` selects the video encoder: `none` (default, `libx264`), `auto` (probes platform candidates with a 1-frame null encode and falls back to `libx264` with a one-line log note), or an explicit hardware encoder (`vaapi`, `nvenc`, `qsv`, `videotoolbox`, failing fast with the probe stderr line if unavailable). `--hwdecode` probes and enables GPU decode + scaling (`scale_cuda` / `scale_vaapi`) before `hwdownload` for software `drawtext`, automatically falling back to CPU decode on any incompatible clip. `--vaapi-device` sets the DRM render node for VAAPI (default `/dev/dri/renderD128`).
+- `--split-by-camera` fetches events once and renders a separate `recap-<date>-<camera>.mp4` and `.json` for each active camera.
+- `--trim-overlaps` trims duplicated pre-capture and overlapping footage between consecutive clips on the same camera (`--pre-capture-seconds`, default `5`), recording `trim_start_seconds` in the manifest and skipping fully subsumed clips.
+- `--snapshot-fallback` turns events with `has_clip=false` and `has_snapshot=true` into smooth 1080p30 Ken Burns `zoompan` segments (`--snapshot-seconds`, default `3`), marked `"media": "snapshot"` in the manifest.
+- `--mqtt-broker`, `--mqtt-topic` (default `frigate_recap/status`), `--mqtt-retain`, and `--mqtt-ha-discovery` publish the secret-free manifest summary over MQTT 3.1.1 (TCP or TLS `mqtts://`, zero extra dependencies) and optionally register Home Assistant MQTT Discovery sensor entities.
 - `--camera NAME` filters to a single camera. `--label A,B` takes a comma list. `--min-score` filters on `data.score` (0.0 to 1.0). `--zone NAME` matches events that entered the zone.
 - `--max-clip-seconds` caps each clip (default 15). A clip shorter than the 0.4s crossfade window is skipped and reported.
 - `--max-clips N` caps the number of clips kept on busy days, ranking overflows by alert severity, score, and duration before restoring chronological order (dropped items are logged in `skipped` as `exceeded --max-clips budget`).
@@ -256,6 +294,13 @@ frigate-recap --day YYYY-MM-DD [--source events|review] [--severity alert|detect
 | `FRIGATE_TOKEN` | Sent as `Authorization: Bearer ...`, for Frigate's own login JWT (port 8971) |
 | `FRIGATE_RECAP_FONT` | TrueType font for the cards (or `--font`) |
 | `FRIGATE_RECAP_FFMPEG` / `FRIGATE_RECAP_FFPROBE` | Binary paths if not on `PATH` |
+| `FRIGATE_RECAP_HWACCEL` | Hardware encoder mode: `none`, `auto`, `vaapi`, `nvenc`, `qsv`, `videotoolbox` (or `--hwaccel`) |
+| `FRIGATE_RECAP_HWDECODE` | Enable verified GPU decode + scaling (`1`/`true`, or `--hwdecode`) |
+| `FRIGATE_RECAP_VAAPI_DEVICE` | DRM render node for VAAPI encoding (default `/dev/dri/renderD128`, or `--vaapi-device`) |
+| `FRIGATE_RECAP_MQTT_BROKER` | MQTT broker `host[:port]` or `mqtt[s]://host[:port]` (fallback: `MQTT_HOST`/`MQTT_PORT`/`MQTT_TLS`) |
+| `FRIGATE_RECAP_MQTT_TOPIC` | MQTT publish topic (default `frigate_recap/status`) |
+| `FRIGATE_RECAP_MQTT_USERNAME` / `FRIGATE_RECAP_MQTT_PASSWORD` | Optional MQTT credentials (fallback: `MQTT_USERNAME`/`MQTT_PASSWORD`) |
+| `FRIGATE_RECAP_MQTT_RETAIN` / `FRIGATE_RECAP_MQTT_HA_DISCOVERY` | Retain MQTT status / publish Home Assistant MQTT Discovery (`1`/`true`) |
 | `TELEGRAM_BOT_TOKEN` / `TELEGRAM_CHAT_ID` | Required for `--deliver-telegram` (optional `TELEGRAM_API_BASE`) |
 | `DISCORD_WEBHOOK_URL` | Required for `--deliver-discord` |
 | `FRIGATE_RECAP_WEBHOOK_URL` / `FRIGATE_RECAP_WEBHOOK_TOKEN` | Fallback URL and optional bearer token for `--deliver-webhook` |
@@ -310,7 +355,7 @@ Plan durations come from event metadata. Real Frigate clips include pre/post cap
 $ uv sync --extra dev
 $ uv run pytest -q
 ..............
-99 passed
+145 passed
 ```
 
 The suite runs against a mock Frigate (FastAPI) with fixture events shaped like a real server's. End-to-end tests render real video with ffmpeg; they skip cleanly when ffmpeg is absent. CI runs the suite on Ubuntu and Windows and builds the Docker image.

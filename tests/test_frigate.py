@@ -188,7 +188,7 @@ class TestClient:
             client.events(*WINDOW)
         client.close()
 
-    def test_401_raises_auth_error_with_briefed_message(self):
+    def test_401_raises_auth_error_with_expected_message(self):
         client = make_client(lambda request: json_response({"message": "Unauthorized"}, status=401))
         with pytest.raises(FrigateAuthError) as excinfo:
             client.events(*WINDOW)
@@ -325,7 +325,7 @@ class TestClipDownload:
 
     def test_download_detects_short_read(self, tmp_path):
         # http.client and httpx alike return short reads without raising, so the
-        # byte count must be compared against Content-Length (LESSONS 2026-09-21).
+        # byte count must be compared against Content-Length.
         def handler(request):
             return httpx.Response(200, content=b"half",
                                   headers={"content-length": "10"},

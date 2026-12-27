@@ -10,10 +10,10 @@
     <source media="(prefers-color-scheme: light)" srcset=".github/assets/btn-1-light.svg">
     <img alt="Quick Start" src=".github/assets/btn-1-light.svg" height="34">
   </picture></a>&nbsp;
-  <a href="https://github.com/Booyaka101/frigate-recap/releases/tag/v0.3.0"><picture>
+  <a href="https://github.com/Booyaka101/frigate-recap/releases/tag/v1.0.0"><picture>
     <source media="(prefers-color-scheme: dark)" srcset=".github/assets/btn-2-dark.svg">
     <source media="(prefers-color-scheme: light)" srcset=".github/assets/btn-2-light.svg">
-    <img alt="Release v0.3.0" src=".github/assets/btn-2-light.svg" height="34">
+    <img alt="Release v1.0.0" src=".github/assets/btn-2-light.svg" height="34">
   </picture></a>&nbsp;
   <a href="#docker"><picture>
     <source media="(prefers-color-scheme: dark)" srcset=".github/assets/btn-3-dark.svg">
@@ -25,8 +25,7 @@
 <p align="center">
   <a href="https://github.com/Booyaka101/frigate-recap/actions/workflows/ci.yml"><img alt="CI" src="https://img.shields.io/github/actions/workflow/status/Booyaka101/frigate-recap/ci.yml?branch=main&style=flat-square&label=CI&labelColor=181816&color=1f6f4a"></a>
   <a href="https://github.com/Booyaka101/frigate-recap/releases/latest"><img alt="Release" src="https://img.shields.io/github/v/release/Booyaka101/frigate-recap?style=flat-square&label=release&labelColor=181816&color=c24d2c"></a>
-  <a href="https://pypi.org/project/frigate-recap/"><img alt="PyPI" src="https://img.shields.io/pypi/v/frigate-recap?style=flat-square&label=pypi&labelColor=181816&color=c24d2c"></a>
-  <a href="pyproject.toml"><img alt="Python 3.12+" src="https://img.shields.io/badge/python-3.12%2B-5c5a54?style=flat-square&labelColor=181816"></a>
+  <a href="go.mod"><img alt="Go" src="https://img.shields.io/github/go-mod/go-version/Booyaka101/frigate-recap?style=flat-square&label=GO&labelColor=181816&color=5c5a54"></a>
   <a href="LICENSE"><img alt="License: AGPL-3.0" src="https://img.shields.io/badge/license-AGPL--3.0-5c5a54?style=flat-square&labelColor=181816"></a>
 </p>
 
@@ -80,19 +79,18 @@ That is real footage from Frigate's public demo instance, rendered by this tool.
 
 **Requirements:**
 
-- Python 3.12+
-- `ffmpeg` and `ffprobe` on `PATH` (Debian/Ubuntu: `apt install ffmpeg`, macOS: `brew install ffmpeg`, Windows: `winget install Gyan.FFmpeg`). The Docker image includes them.
+- `ffmpeg` and `ffprobe` on `PATH` (Debian/Ubuntu: `apt install ffmpeg`, macOS: `brew install ffmpeg`, Windows: `winget install Gyan.FFmpeg`). The Docker image and Home Assistant add-on include them.
 - A Frigate server, 0.14 through 0.18. Clip routes are confirmed against the server's own OpenAPI (`/api/openapi.json`, falling back to `/openapi.json`) before the first download, automatically using Frigate 0.18's `/api/review/{review_id}/clip.mp4` endpoint when present and falling back to `/api/{camera}/start/{start_ts}/end/{end_ts}/clip.mp4` on 0.14-0.17.
 
-Install from source with `uv` (or `pip install frigate-recap` / `pip install .`):
+Download a static binary from the [latest release](https://github.com/Booyaka101/frigate-recap/releases/latest) (`frigate-recap-linux-amd64`, `frigate-recap-linux-arm64`, `frigate-recap-darwin-arm64`, or `frigate-recap.exe`, verified against `SHA256SUMS.txt`), use the Docker image below, or build from source:
 
 ```console
-$ git clone https://github.com/Booyaka101/frigate-recap
-$ cd frigate-recap
-$ uv sync            # or: pip install .
-$ uv run frigate-recap --version
-frigate-recap 0.3.0
+$ go install github.com/Booyaka101/frigate-recap/cmd/frigate-recap@latest
+$ frigate-recap --version
+frigate-recap 1.0.0
 ```
+
+Static zero-CGO Go binary with embedded IANA timezone data (`time/tzdata`) and zero runtime dependencies beyond `ffmpeg`, `ffprobe`, and a system font (`fonts-dejavu-core` on Debian/Ubuntu). The legacy Python `0.3.0` release remains archived on PyPI.
 
 Try it against Frigate's public demo instance (the demo keeps a few days of footage, so pick a recent day):
 
@@ -134,7 +132,7 @@ $ docker run --rm \
     frigate-recap --days 7 --source review --hwaccel auto --out /data
 ```
 
-The default `python:3.12-slim` image keeps size down by omitting GPU userspace drivers. For VAAPI inside Docker, extend the image with your GPU's VAAPI driver package (`intel-media-va-driver` for Intel Gen 6+, `i965-va-driver` for older Intel Gen 1-5, or `mesa-va-drivers` for AMD Radeon), or run with `--hwaccel auto` to fall back cleanly to `libx264` when no hardware driver is installed. For NVIDIA GPUs, use the NVIDIA Container Toolkit (`--gpus all`) with an NVENC-enabled FFmpeg build. See Frigate's [hardware acceleration guide](https://docs.frigate.video/configuration/hardware_acceleration_video/) for host driver details.
+The default `debian:bookworm-slim` image keeps size down by dropping the Python runtime and omitting GPU userspace drivers. For VAAPI inside Docker, extend the image with your GPU's VAAPI driver package (`intel-media-va-driver` for Intel Gen 6+, `i965-va-driver` for older Intel Gen 1-5, or `mesa-va-drivers` for AMD Radeon), or run with `--hwaccel auto` to fall back cleanly to `libx264` when no hardware driver is installed. For NVIDIA GPUs, use the NVIDIA Container Toolkit (`--gpus all`) with an NVENC-enabled FFmpeg build. See Frigate's [hardware acceleration guide](https://docs.frigate.video/configuration/hardware_acceleration_video/) for host driver details.
 
 The release workflow publishes container images to `ghcr.io/booyaka101/frigate-recap` when a version tag is pushed.
 
@@ -215,6 +213,7 @@ A day with no events is not an error: `frigate-recap` still writes `recap-YYYY-M
 | `0` | A recap was written (even a quiet-day card, even with some clips skipped) |
 | `1` | Error: bad arguments, ffmpeg missing, unexpected response, or delivery failure |
 | `2` | `auth failed: HTTP 401/403`, or the API is unreachable |
+| `130` | Interrupted by `SIGINT` or `SIGTERM` |
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset=".github/assets/divider-dark.svg">
@@ -269,7 +268,7 @@ frigate-recap [--day YYYY-MM-DD | --from YYYY-MM-DD --to YYYY-MM-DD | --days N]
 - `--hwaccel` selects the video encoder: `none` (default, `libx264`), `auto` (probes platform candidates with a 1-frame null encode and falls back to `libx264` with a one-line log note), or an explicit hardware encoder (`vaapi`, `nvenc`, `qsv`, `videotoolbox`, failing fast with the probe stderr line if unavailable). `--hwdecode` probes and enables GPU decode + scaling (`scale_cuda` / `scale_vaapi`) before `hwdownload` for software `drawtext`, automatically falling back to CPU decode on any incompatible clip. `--vaapi-device` sets the DRM render node for VAAPI (default `/dev/dri/renderD128`).
 - `--split-by-camera` fetches events once and renders a separate `recap-<date>-<camera>.mp4` and `.json` for each active camera.
 - `--trim-overlaps` trims duplicated pre-capture and overlapping footage between consecutive clips on the same camera (`--pre-capture-seconds`, default `5`), recording `trim_start_seconds` in the manifest and skipping fully subsumed clips.
-- `--snapshot-fallback` turns events with `has_clip=false` and `has_snapshot=true` into smooth 1080p30 Ken Burns `zoompan` segments (`--snapshot-seconds`, default `3`), marked `"media": "snapshot"` in the manifest.
+- `--snapshot-fallback` turns events with `has_clip=false` and `has_snapshot=true` into smooth 1080p30 Ken Burns `zoompan` segments (`--snapshot-seconds`, default `3`), marked `"media": "snapshot"` in the manifest. (JPEG, PNG, and WebP snapshots are validated in Go before rendering.)
 - `--mqtt-broker`, `--mqtt-topic` (default `frigate_recap/status`), `--mqtt-retain`, and `--mqtt-ha-discovery` publish the secret-free manifest summary over MQTT 3.1.1 (TCP or TLS `mqtts://`, zero extra dependencies) and optionally register Home Assistant MQTT Discovery sensor entities.
 - `--camera NAME` filters to a single camera. `--label A,B` takes a comma list. `--min-score` filters on `data.score` (0.0 to 1.0). `--zone NAME` matches events that entered the zone.
 - `--max-clip-seconds` caps each clip (default 15). A clip shorter than the 0.4s crossfade window is skipped and reported.
@@ -352,13 +351,12 @@ Plan durations come from event metadata. Real Frigate clips include pre/post cap
 <summary><strong>Development and testing</strong></summary>
 
 ```console
-$ uv sync --extra dev
-$ uv run pytest -q
-..............
-145 passed
+$ go test ./...
+$ go vet ./...
+$ go build -o frigate-recap ./cmd/frigate-recap
 ```
 
-The suite runs against a mock Frigate (FastAPI) with fixture events shaped like a real server's. End-to-end tests render real video with ffmpeg; they skip cleanly when ffmpeg is absent. CI runs the suite on Ubuntu and Windows and builds the Docker image.
+Tests run against `httptest.Server` mock Frigate endpoints, a loopback TCP MQTT 3.1.1 broker, and real `ffmpeg`/`ffprobe` end-to-end rendering (skipping cleanly when ffmpeg is absent). CI runs `gofmt`, `go vet`, `go test -race ./...` on Ubuntu (with ffmpeg), `go test ./...` on Windows, cross-compiles static binaries for `linux/amd64`, `linux/arm64`, `darwin/arm64`, and `windows/amd64`, validates `addon/frigate_recap/run.sh`, and builds the Docker image.
 
 </details>
 

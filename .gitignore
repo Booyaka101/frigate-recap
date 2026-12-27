@@ -1,11 +1,10 @@
-__pycache__/
-*.py[cod]
-*.egg-info/
+/frigate-recap
+/frigate-recap.exe
 dist/
 build/
 .venv/
 .pytest_cache/
-.ruff_cache/
+__pycache__/
 .tools/
 .scratch/
 PROGRESS.md

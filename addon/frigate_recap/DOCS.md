@@ -1,6 +1,6 @@
 # Frigate Recap Home Assistant Add-on
 
-Render daily or multi-day Frigate NVR digest MP4s directly into Home Assistant's `/media` folder, with optional GPU encoding, overlap trimming, snapshot Ken Burns fallback, chat delivery, and MQTT sensor publishing.
+Render daily or multi-day Frigate NVR digest MP4s directly into Home Assistant's `/media` folder using a static zero-CGO Go binary, with optional GPU encoding, overlap trimming, snapshot Ken Burns fallback, chat delivery, and MQTT sensor publishing.
 
 ## Installation
 

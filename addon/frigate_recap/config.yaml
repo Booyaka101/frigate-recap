@@ -1,5 +1,5 @@
 name: "Frigate Recap"
-version: "0.3.0"
+version: "1.0.0"
 slug: "frigate_recap"
 description: "Render daily or multi-day Frigate NVR digest MP4s with lower thirds, GPU encoding, and MQTT status publishing."
 url: "https://github.com/Booyaka101/frigate-recap"

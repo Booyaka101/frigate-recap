@@ -7,23 +7,52 @@ on:
 
 jobs:
   test:
-    timeout-minutes: 30
-    strategy:
-      fail-fast: false
-      matrix:
-        os: [ubuntu-latest, windows-latest]
-    runs-on: ${{ matrix.os }}
+    timeout-minutes: 20
+    runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
+      - uses: actions/setup-go@v5
         with:
-          python-version: "3.12"
-      - name: Install uv
-        run: pip install uv
-      - name: Sync dependencies
-        run: uv sync --extra dev --frozen
-      - name: Run tests
-        run: uv run pytest -v
+          go-version-file: go.mod
+      - name: Install ffmpeg and fonts
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends ffmpeg fonts-dejavu-core
+      - name: Format check
+        run: |
+          unformatted=$(gofmt -l .)
+          if [ -n "$unformatted" ]; then
+            echo "Unformatted Go files:"
+            echo "$unformatted"
+            exit 1
+          fi
+      - name: Vet
+        run: go vet ./...
+      - name: Test
+        run: go test -race ./...
+      - name: Validate add-on script
+        run: bash -n addon/frigate_recap/run.sh
+      - name: Cross-compile static binaries
+        run: |
+          mkdir -p dist
+          CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -trimpath -ldflags="-s -w" -o dist/frigate-recap-linux-amd64 ./cmd/frigate-recap
+          CGO_ENABLED=0 GOOS=linux GOARCH=arm64 go build -trimpath -ldflags="-s -w" -o dist/frigate-recap-linux-arm64 ./cmd/frigate-recap
+          CGO_ENABLED=0 GOOS=darwin GOARCH=arm64 go build -trimpath -ldflags="-s -w" -o dist/frigate-recap-darwin-arm64 ./cmd/frigate-recap
+          CGO_ENABLED=0 GOOS=windows GOARCH=amd64 go build -trimpath -ldflags="-s -w" -o dist/frigate-recap.exe ./cmd/frigate-recap
+          ls -lh dist
+
+  test-windows:
+    timeout-minutes: 15
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+      - name: Vet and test
+        run: |
+          go vet ./...
+          go test ./...
 
   docker:
     timeout-minutes: 15
@@ -34,3 +63,5 @@ jobs:
         run: docker build -t frigate-recap:ci .
       - name: Smoke
         run: docker run --rm frigate-recap:ci --version
+      - name: Image size
+        run: docker image inspect frigate-recap:ci --format '{{.Size}}'

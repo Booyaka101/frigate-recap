@@ -1,5 +1,32 @@
 # Changelog
 
+## 1.0.0 - 2026-12-27
+
+Rewrote the CLI and runtime from Python 3.12 (`httpx`, `Pillow`, `tzdata`) to pure zero-CGO Go 1.26.
+
+### Changed
+
+- Single static binaries (`frigate-recap-linux-amd64`, `frigate-recap-linux-arm64`,
+  `frigate-recap-darwin-arm64`, `frigate-recap.exe`) plus `SHA256SUMS.txt` are now
+  built and published directly to GitHub Releases. The final Python release (`0.3.0`)
+  remains archived on PyPI.
+- Uses Go standard library for HTTP retries, multipart streaming uploads, MQTT 3.1.1
+  QoS 1 TCP/TLS publishing, and embedded IANA timezone data (`time/tzdata`), with
+  `golang.org/x/image` as the sole external module for OpenType PNG card rendering
+  and snapshot validation.
+- Switched the container image from `python:3.12-slim` to a multi-stage
+  `golang:1.26-alpine` to `debian:bookworm-slim` build keeping Debian VAAPI driver
+  compatibility while dropping the Python runtime.
+- Updated the Home Assistant add-on (`addon/frigate_recap/`) to `1.0.0` on
+  `debian:bookworm-slim`, downloading and SHA-256 verifying the released static Go
+  binary instead of installing from PyPI.
+- Preserved existing CLI flags, JSON manifest/plan schemas, OpenAPI 0.14-0.18
+  route discovery, hardware encoder/decoder probing, overlap trimming, snapshot
+  Ken Burns fallback, delivery redaction, MQTT/HA Discovery, and exit codes (`0/1/2/130`).
+- Added graceful `SIGINT`/`SIGTERM` cancellation via `signal.NotifyContext`, and
+  matched Python's `urllib.parse.quote(s, safe="")` path-segment encoding for `:`
+  and spaces.
+
 ## 0.3.0 - 2026-12-27
 
 Verified hardware-accelerated video encoding, multi-day digest ranges, and Frigate 0.18 OpenAPI review-clip route discovery.

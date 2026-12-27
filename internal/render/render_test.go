@@ -11,7 +11,10 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
+	"sort"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -194,6 +197,7 @@ func TestEndToEndFFmpegPipeline(t *testing.T) {
 		},
 	}
 
+	var reqMu sync.Mutex
 	var requested []string
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch r.URL.Path {
@@ -208,11 +212,15 @@ func TestEndToEndFFmpegPipeline(t *testing.T) {
 			}
 			_, _ = w.Write([]byte(`[]`))
 		case "/api/review/rev-1/clip.mp4":
+			reqMu.Lock()
 			requested = append(requested, r.URL.Path)
+			reqMu.Unlock()
 			w.Header().Set("Content-Type", "video/mp4")
 			_, _ = w.Write(clipBytes)
 		case "/api/events/det-1/snapshot.jpg":
+			reqMu.Lock()
 			requested = append(requested, r.URL.Path)
+			reqMu.Unlock()
 			w.Header().Set("Content-Type", "image/jpeg")
 			_, _ = w.Write(snapBytes)
 		default:
@@ -243,7 +251,12 @@ func TestEndToEndFFmpegPipeline(t *testing.T) {
 	if doc["day"] != "2026-12-20 to 2026-12-26" {
 		t.Fatalf("unexpected manifest day: %v", doc["day"])
 	}
-	if len(requested) != 2 || requested[0] != "/api/review/rev-1/clip.mp4" || requested[1] != "/api/events/det-1/snapshot.jpg" {
-		t.Fatalf("unexpected requested routes: %v", requested)
+	reqMu.Lock()
+	gotRoutes := append([]string(nil), requested...)
+	reqMu.Unlock()
+	sort.Strings(gotRoutes)
+	wantRoutes := []string{"/api/events/det-1/snapshot.jpg", "/api/review/rev-1/clip.mp4"}
+	if !slices.Equal(gotRoutes, wantRoutes) {
+		t.Fatalf("unexpected requested routes: %v", gotRoutes)
 	}
 }

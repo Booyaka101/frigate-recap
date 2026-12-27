@@ -1,7 +1,7 @@
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset=".github/assets/banner-dark.svg">
   <source media="(prefers-color-scheme: light)" srcset=".github/assets/banner-light.svg">
-  <img alt="frigate-recap: Turn one day of Frigate NVR events into a single 1080p30 digest MP4 with lower thirds and crossfades." src=".github/assets/banner-light.svg" width="100%">
+  <img alt="frigate-recap: Turn one or more days of Frigate NVR events into a single 1080p30 digest MP4 with lower thirds and crossfades." src=".github/assets/banner-light.svg" width="100%">
 </picture>
 
 <p align="center">
@@ -41,7 +41,7 @@
 
 Turn one or more days of [Frigate](https://frigate.video) NVR events into a single digest MP4: a title card, every event clip normalized to 1080p30 and burned with a lower third (`HH:MM camera - label` for single days, `MM-DD HH:MM camera - label` for multi-day digests), crossfades between clips, and a stats end card. Built to run from cron, with optional verified GPU encoding (`--hwaccel auto`).
 
-Frigate records each detection as its own short clip, with no built-in way to review a full day as one video. That feature has been requested since [2019](https://github.com/blakeblackshear/frigate/issues/54) ("Something like this would be incredible." is the maintainer's own words on the pinned issue), came up again in [2026](https://github.com/blakeblackshear/frigate/issues/23886), and the maintainers' answer has been that it belongs in [a separate repo that uses the API](https://github.com/blakeblackshear/frigate/discussions/7519). That is this repo.
+Frigate records each detection as its own short clip, with no built-in way to watch a day's events as one video. People have asked for a daily summary since [issue #54](https://github.com/blakeblackshear/frigate/issues/54) (and again in [#23886](https://github.com/blakeblackshear/frigate/issues/23886)), and the maintainers' position has been that it fits better as [a separate tool against the API](https://github.com/blakeblackshear/frigate/discussions/7519). Unlike the motion-superimposition demo in #54, this stitches clips sequentially with lower thirds, crossfades, and optional overlap trimming.
 
 <p align="center">
   <img alt="A rendered recap of the public demo instance: title card, beach-camera clips with lower thirds, stats end card" src="examples/images/recap-sample.gif" width="100%">
@@ -231,8 +231,8 @@ A day with no events is not an error: `frigate-recap` still writes `recap-YYYY-M
 </picture>
 
 - Demo run (`demo.frigate.video`, `beach`, `person`, `--min-score 0.84`, `--max-clip-seconds 3`): **23.4s** 1080p30 MP4 across 8 clips, rendered in **18s wall** with 4x parallel clip downloads.
-- Default config limits: `15.0s` max clip duration, `0.4s` crossfade window (minimum clip length `0.5s`), `5.0s` quiet-day card, `250 kbps` floor and `500 Mbps` ceiling for `--max-size-mb` rate control.
-- Packaging in `v0.2.1` excludes `examples/`, `.github/`, and scratch directories from the PyPI sdist (shrinking it from 3.89 MB to ~75 KB).
+- Frigate 0.18.4 multi-day review run (`demo.frigate.video`, `--days 2 --source review --hwaccel auto --max-clips 4 --max-clip-seconds 3`): auto-discovered `/api/review/{review_id}/clip.mp4` and encoded 13.0s 1080p30 via `h264_nvenc`.
+- Default limits: `15.0s` max clip duration, `0.4s` crossfade window (minimum clip length `0.5s`), `5.0s` quiet-day card, `250 kbps` floor and `500 Mbps` ceiling for `--max-size-mb` rate control.
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset=".github/assets/divider-dark.svg">
@@ -342,7 +342,7 @@ Plan durations come from event metadata. Real Frigate clips include pre/post cap
 
 - Timezone: the day window and the `HH:MM` stamps use the machine's zone unless `--tz` is given. In a container set `TZ` or pass `--tz`.
 - The title-card counts come from `/api/events/summary` and follow `--camera`/`--label` but not `--zone` (summary rows cannot be zone-filtered reliably).
-- Real Frigate clips include pre/post capture, so two events close together can share a little footage.
+- Real Frigate clips include pre/post capture, so adjacent clips on the same camera can repeat a few seconds unless `--trim-overlaps` is passed.
 - Servers that ignore `offset` paging cap a run at 500 events; the manifest carries a note when that happens.
 - Lower thirds are injected through `textfile=` with `expansion=none`, so GenAI descriptions containing `:`, `'`, `%`, `\`, or `%{` render safely without breaking the filter graph.
 

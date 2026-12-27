@@ -446,8 +446,7 @@ def fetch_stats(
     *,
     summary_rows: list[dict] | None = None,
 ) -> dict:
-    """Title-card stats. /api/events/summary is the source per the brief; the
-    event list is the fallback when the endpoint errors."""
+    """Title-card stats from /api/events/summary, falling back to the event list."""
     if cfg.source == "review":
         cameras = len({event.camera for event in included})
         return {"events": len(included), "cameras": cameras, "source": "review"}

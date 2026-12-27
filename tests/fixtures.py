@@ -52,7 +52,7 @@ def _event(event_id: str, camera: str, label: str, start: float, end: float | No
 
 
 def worked_example_events() -> list[dict]:
-    """The three events from the brief: 7.2s + 9.8s + 5.5s, the cat clip silent."""
+    """Three fixture events: 7.2s + 9.8s + 5.5s, with the cat clip silent."""
     return [
         _event(PERSON_ID, "front_door", "person", epoch(8, 12, 33),
                epoch(8, 12, 33) + 7.2, 0.91, ["front_door_steps"]),

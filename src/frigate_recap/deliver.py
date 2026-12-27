@@ -204,7 +204,8 @@ def build_caption(manifest: dict) -> str:
     included = manifest.get("included") or []
     skipped = manifest.get("skipped") or []
     if not included:
-        return f"Frigate Recap {day}: quiet day (no events)"
+        noun = "quiet period" if manifest.get("date_range") else "quiet day"
+        return f"Frigate Recap {day}: {noun} (no events)"
 
     duration = (manifest.get("output") or {}).get("duration_seconds")
     per_camera = manifest.get("per_camera") or {}
@@ -230,7 +231,7 @@ def build_caption(manifest: dict) -> str:
 
 def build_webhook_summary(manifest: dict) -> dict:
     """Build a secret-free summary object for generic webhook payloads."""
-    return {
+    summary = {
         "day": manifest.get("day"),
         "timezone": manifest.get("timezone"),
         "stats": manifest.get("stats"),
@@ -240,6 +241,11 @@ def build_webhook_summary(manifest: dict) -> dict:
         "per_label": manifest.get("per_label") or {},
         "output": manifest.get("output") or {},
     }
+    if manifest.get("date_range"):
+        summary["date_range"] = manifest["date_range"]
+    if manifest.get("encoder"):
+        summary["encoder"] = manifest["encoder"]
+    return summary
 
 
 def _request_fields(target: DeliveryTarget, caption: str, manifest: dict) -> tuple[dict[str, str], str]:

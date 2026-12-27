@@ -1,5 +1,74 @@
 # Changelog
 
+## 0.3.0 - 2026-12-27
+
+Verified hardware-accelerated video encoding, multi-day digest ranges, and Frigate 0.18 OpenAPI review-clip route discovery.
+
+- Hardware-accelerated encoding (`--hwaccel {none,auto,vaapi,nvenc,qsv,videotoolbox}`,
+  default `none`, env `FRIGATE_RECAP_HWACCEL`; `--vaapi-device PATH`, default
+  `/dev/dri/renderD128`, env `FRIGATE_RECAP_VAAPI_DEVICE`):
+  - Added `VideoEncoder` and `probe_hwaccel()` in `normalize.py`, running a 1-frame
+    null-output probe with a 10-second timeout to verify the encoder initializes on
+    the actual host or container.
+  - `auto` mode probes platform candidates in order (Linux: `nvenc`, `vaapi`, `qsv`;
+    macOS: `videotoolbox`; Windows: `nvenc`, `qsv`) and falls back to `libx264` with
+    a single-line log note when unavailable. Explicit modes fail fast with `RenderError`
+    naming the probe stderr line.
+  - Built per-encoder ffmpeg arguments for `card_command()`, `normalize_command()`,
+    and `final_command()`, including VAAPI `-vaapi_device` placement before inputs,
+    `,format=nv12,hwupload` after software `drawtext` and `xfade` (`[vout]`), omitting
+    `-pix_fmt yuv420p` for VAAPI hardware surfaces, and translating `--max-size-mb`
+    rate-control flags (`-b:v`, `-maxrate`, `-bufsize`) with the 250 kbps floor and
+    500 Mbps ceiling.
+  - Rejected empty paths and control characters in `--vaapi-device` and
+    `FRIGATE_RECAP_VAAPI_DEVICE`.
+  - Recorded `encoder` and `hwaccel_requested` in both `--plan` JSON and `recap-*.json`
+    manifests.
+  - Added `--hwdecode` (`FRIGATE_RECAP_HWDECODE=1`) to probe and enable GPU decode +
+    scaling (`scale_cuda` on NVENC, `scale_vaapi` on VAAPI) with `hwdownload,format=nv12`
+    before software `drawtext`, automatically falling back to software decode if a
+    clip uses an unsupported codec or pixel format.
+- Multi-day digest ranges (`--from YYYY-MM-DD`, `--to YYYY-MM-DD`, `--days N`):
+  - Added inclusive local calendar day ranges up to 31 days (`--from`/`--to`, or
+    `--days N` for the last N completed days ending yesterday), with clean exit-1
+    validation for mutual exclusivity with `--day`, reversed bounds, or ranges over
+    31 days, and DST-accurate window boundaries.
+  - Multi-day runs write `recap-<start>_to_<end>.mp4` and `.json`, title cards with
+    `<start> to <end>` headers (auto-fitted to 1920px width), `MM-DD HH:MM` lower
+    thirds, and a `date_range` object in the manifest and plan JSON. Single-day runs
+    keep exact existing filenames, card text, and `HH:MM` lower thirds.
+- Intraday windows (`--since HH:MM`, `--until HH:MM`) and per-camera splits (`--split-by-camera`):
+  - Single-day `--since`/`--until` narrows the query window directly (wrapping overnight
+    when `--since > --until`, e.g. `22:00` to `06:00`); multi-day runs filter each day's
+    events by local time of day.
+  - `--split-by-camera` fetches once and writes one `recap-<date>-<camera>.mp4` and
+    `.json` per active camera.
+- Pre-capture overlap trimming (`--trim-overlaps`, `--pre-capture-seconds`):
+  - Seeks past duplicated pre-capture and overlapping footage between consecutive clips
+    on the same camera (capping assumed pre-capture to the clip's actual extra duration
+    on disk), skipping fully subsumed clips and recording `trim_start_seconds` in the
+    manifest and plan.
+- Snapshot Ken Burns fallback (`--snapshot-fallback`, `--snapshot-seconds`):
+  - When `has_clip` is false and `has_snapshot` is true, fetches the OpenAPI-discovered
+    snapshot (`/api/events/{event_id}/snapshot.jpg` or review recording snapshot),
+    validates it with Pillow, renders a 1080p30 Ken Burns `zoompan` segment with
+    lower third and silent audio, and marks `"media": "snapshot"` in the manifest.
+- MQTT manifest publishing and Home Assistant add-on packaging:
+  - Added a zero-dependency MQTT 3.1.1 publisher (`--mqtt-broker`, `--mqtt-topic`,
+    `--mqtt-retain`, `--mqtt-ha-discovery`, plus `FRIGATE_RECAP_MQTT_*` / `MQTT_*`
+    env vars) with TLS, username/password auth, QoS 1 PUBACK verification, secret
+    redaction, and Home Assistant MQTT Discovery sensor payloads.
+  - Added Home Assistant Supervisor add-on repository packaging (`repository.yaml` and
+    `addon/frigate_recap/{config.yaml,build.yaml,Dockerfile,run.sh,DOCS.md}`) with
+    automatic Supervisor MQTT service discovery, `/media/frigate-recap` output, and
+    cron scheduling.
+- Frigate 0.18 review-clip route discovery:
+  - Extended `review_clip_url()` and `event_clip_url()` to prefer Frigate 0.18's
+    `/api/review/{review_id}/clip.mp4` route (or an equivalent `{id}` review clip
+    template) when advertised by OpenAPI, falling back to
+    `/api/{camera}/start/{start_ts}/end/{end_ts}/clip.mp4` on Frigate 0.14-0.17 or
+    when OpenAPI is unreachable.
+
 ## 0.2.1 - 2026-12-20
 
 Review-pass hardening and lean source distribution packaging.

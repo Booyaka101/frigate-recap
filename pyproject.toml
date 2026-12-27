@@ -1,7 +1,7 @@
 [project]
 name = "frigate-recap"
-version = "0.2.1"
-description = "Turn one day of Frigate NVR events into a single digest MP4"
+version = "0.3.0"
+description = "Turn one or more days of Frigate NVR events into a single digest MP4"
 readme = "README.md"
 requires-python = ">=3.12"
 license = { text = "AGPL-3.0-or-later" }
@@ -50,11 +50,13 @@ packages = ["src/frigate_recap"]
 [tool.hatch.build.targets.sdist]
 exclude = [
   ".github/",
+  "addon/",
   "examples/",
   ".scratch/",
   ".tools/",
   "recaps/",
   "PROGRESS.md",
+  "repository.yaml",
 ]
 
 [tool.pytest.ini_options]

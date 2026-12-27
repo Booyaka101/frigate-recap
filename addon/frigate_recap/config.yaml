@@ -1,0 +1,81 @@
+name: "Frigate Recap"
+version: "0.3.0"
+slug: "frigate_recap"
+description: "Render daily or multi-day Frigate NVR digest MP4s with lower thirds, GPU encoding, and MQTT status publishing."
+url: "https://github.com/Booyaka101/frigate-recap"
+arch:
+  - amd64
+  - aarch64
+init: false
+startup: application
+boot: auto
+video: true
+services:
+  - mqtt:want
+map:
+  - media:rw
+  - share:rw
+options:
+  frigate_url: "http://ccab4aaf-frigate:5000"
+  source: "review"
+  severity: "alert"
+  days: 1
+  max_clip_seconds: 15
+  max_clips: 30
+  trim_overlaps: true
+  pre_capture_seconds: 5
+  snapshot_fallback: true
+  snapshot_seconds: 3
+  split_by_camera: false
+  hwaccel: "auto"
+  hwdecode: false
+  vaapi_device: "/dev/dri/renderD128"
+  out_dir: "/media/frigate-recap"
+  mqtt_enabled: true
+  mqtt_topic: "frigate_recap/status"
+  mqtt_retain: true
+  mqtt_ha_discovery: true
+  run_on_start: false
+  schedule_cron: "15 0 * * *"
+schema:
+  frigate_url: url
+  frigate_api_key: password?
+  frigate_token: password?
+  source: list(events|review)
+  severity: list(alert|detection|all)
+  days: int(1,31)
+  since: str?
+  until: str?
+  camera: str?
+  labels: str?
+  zone: str?
+  min_score: float(0,1)?
+  max_clip_seconds: float(1,300)
+  max_clips: int(1,500)
+  max_size_mb: float(1,2000)?
+  trim_overlaps: bool
+  pre_capture_seconds: float(0,60)
+  snapshot_fallback: bool
+  snapshot_seconds: float(0.5,30)
+  split_by_camera: bool
+  hwaccel: list(none|auto|vaapi|nvenc|qsv|videotoolbox)
+  hwdecode: bool
+  vaapi_device: str
+  tz: str?
+  out_dir: str
+  deliver_telegram: bool?
+  telegram_bot_token: password?
+  telegram_chat_id: str?
+  deliver_discord: bool?
+  discord_webhook_url: password?
+  deliver_webhook_url: password?
+  deliver_webhook_token: password?
+  mqtt_enabled: bool
+  mqtt_broker: str?
+  mqtt_topic: str
+  mqtt_username: str?
+  mqtt_password: password?
+  mqtt_retain: bool
+  mqtt_ha_discovery: bool
+  run_on_start: bool
+  schedule_cron: str

@@ -6,6 +6,7 @@ import os
 import threading
 import time
 from dataclasses import dataclass
+from datetime import datetime, time as dt_time
 from urllib.parse import quote
 
 import httpx
@@ -16,7 +17,10 @@ RETRY_BACKOFF_SECONDS = 1.0
 MAX_PAGES = 40
 CLIP_TEMPLATE = "/api/events/{event_id}/clip.mp4"
 REVIEW_CLIP_TEMPLATE = "/api/{camera}/start/{start_ts}/end/{end_ts}/clip.mp4"
+SNAPSHOT_TEMPLATE = "/api/events/{event_id}/snapshot.jpg"
+RECORDING_SNAPSHOT_TEMPLATE = "/api/{camera}/recordings/{frame_time}/snapshot.jpg"
 OPENAPI_CANDIDATES = ("/api/openapi.json", "/openapi.json")
+_UNSET = object()
 
 
 class FrigateError(Exception):
@@ -38,6 +42,7 @@ class FrigateApiError(FrigateError):
 SKIP_NO_CLIP = "has_clip false"
 SKIP_IN_PROGRESS = "event still in progress (no end_time)"
 SKIP_OUT_OF_WINDOW = "starts outside the requested day"
+SKIP_TIME_WINDOW = "outside --since/--until time window"
 SKIP_SEVERITY_FILTER = "outside --severity filter"
 SKIP_CAMERA_FILTER = "outside --camera filter"
 SKIP_LABEL_FILTER = "outside --label filter"
@@ -45,6 +50,8 @@ SKIP_ZONE_FILTER = "outside --zone filter"
 SKIP_LOW_SCORE = "score below --min-score"
 SKIP_MAX_CLIPS = "exceeded --max-clips budget"
 SKIP_DOWNLOAD_FAILED = "clip download failed after retries"
+SKIP_SNAPSHOT_FAILED = "snapshot download failed after retries"
+SKIP_OVERLAP_SUBSUMED = "fully covered by previous clip overlap"
 SKIP_PROBE_FAILED = "clip could not be probed"
 SKIP_TOO_SHORT = "clip shorter than the crossfade window"
 
@@ -127,6 +134,11 @@ class RecapEvent:
     title: str | None = None
     description: str | None = None
     sub_labels: tuple[str, ...] = ()
+    detection_id: str | None = None
+
+    @property
+    def uses_snapshot(self) -> bool:
+        return not self.has_clip and self.has_snapshot
 
     @property
     def duration(self) -> float | None:
@@ -175,6 +187,8 @@ class RecapEvent:
         if score is None:
             score = data.get("top_score") if data.get("top_score") is not None else raw.get("score")
         raw_has_clip = raw.get("has_clip")
+        detections = data.get("detections") if isinstance(data.get("detections"), list) else ()
+        detection_id = next((_clean_text(d) for d in detections if _clean_text(d)), None)
         return cls(
             id=str(raw.get("id", "")),
             camera=str(raw.get("camera", "")),
@@ -183,7 +197,7 @@ class RecapEvent:
             start_time=float(raw.get("start_time") or 0.0),
             end_time=float(end_time) if end_time is not None else None,
             has_clip=True if raw_has_clip is None else bool(raw_has_clip),
-            has_snapshot=bool(raw.get("has_snapshot") or raw.get("thumb_path")),
+            has_snapshot=bool(raw.get("has_snapshot") or raw.get("thumb_path") or detection_id),
             score=float(score) if score is not None else None,
             source="review",
             severity=severity,
@@ -191,6 +205,7 @@ class RecapEvent:
             title=title,
             description=description,
             sub_labels=_parse_sub_labels(data.get("sub_labels") or raw.get("sub_label")),
+            detection_id=detection_id,
         )
 
 
@@ -222,6 +237,26 @@ def apply_max_clips(
     return kept, dropped
 
 
+def _in_time_of_day_window(
+    timestamp: float,
+    since_time: dt_time | None,
+    until_time: dt_time | None,
+    tz=None,
+) -> bool:
+    if since_time is None and until_time is None:
+        return True
+    local_dt = datetime.fromtimestamp(timestamp, tz=tz) if tz is not None else datetime.fromtimestamp(timestamp)
+    tod = local_dt.time().replace(microsecond=0)
+    if since_time is not None and until_time is not None:
+        if since_time < until_time:
+            return since_time <= tod < until_time
+        # Overnight time-of-day filter (e.g. 22:00..06:00)
+        return tod >= since_time or tod < until_time
+    if since_time is not None:
+        return tod >= since_time
+    return tod < until_time  # type: ignore[operator]
+
+
 def select_events(
     raw_events: list[dict],
     window: tuple[float, float],
@@ -233,6 +268,11 @@ def select_events(
     source: str = "events",
     severity: str | None = None,
     max_clips: int | None = None,
+    snapshot_fallback: bool = False,
+    since_time: dt_time | None = None,
+    until_time: dt_time | None = None,
+    tz=None,
+    apply_time_filter: bool = False,
 ) -> tuple[list[RecapEvent], list[SkippedEvent]]:
     """Apply every filter client-side; the API query is only a pre-filter.
 
@@ -254,6 +294,8 @@ def select_events(
         event_labels = event.objects or ((event.label,) if event.label else ())
         if not (window_start <= event.start_time < window_end):
             skipped.append(SkippedEvent(event, SKIP_OUT_OF_WINDOW))
+        elif apply_time_filter and not _in_time_of_day_window(event.start_time, since_time, until_time, tz):
+            skipped.append(SkippedEvent(event, SKIP_TIME_WINDOW))
         elif source == "review" and severity and severity != "all" and event.severity != severity:
             skipped.append(SkippedEvent(event, SKIP_SEVERITY_FILTER))
         elif camera and event.camera != camera:
@@ -262,9 +304,9 @@ def select_events(
             skipped.append(SkippedEvent(event, SKIP_LABEL_FILTER))
         elif zone and zone not in event.zones:
             skipped.append(SkippedEvent(event, SKIP_ZONE_FILTER))
-        elif not event.has_clip:
+        elif not event.has_clip and not (snapshot_fallback and event.has_snapshot):
             skipped.append(SkippedEvent(event, SKIP_NO_CLIP))
-        elif event.end_time is None:
+        elif event.end_time is None and event.has_clip:
             skipped.append(SkippedEvent(event, SKIP_IN_PROGRESS))
         elif min_score is not None and (event.score is None or event.score < min_score):
             skipped.append(SkippedEvent(event, SKIP_LOW_SCORE))
@@ -308,6 +350,9 @@ class FrigateClient:
         self._openapi_paths: dict | None = None
         self._clip_template: str | None = None
         self._review_clip_template: str | None = None
+        self._review_id_clip_template: str | None | object = _UNSET
+        self._snapshot_template: str | None = None
+        self._recording_snapshot_template: str | None = None
 
     def close(self) -> None:
         self._client.close()
@@ -332,12 +377,30 @@ class FrigateClient:
         self._openapi_paths = {}
         return self._openapi_paths
 
-    def _resolve_template(self, predicate, default: str, transform=None) -> str:
+    def _resolve_template(self, predicate, default: str | None, transform=None) -> str | None:
         for path in self._fetch_openapi_paths():
             if predicate(path):
                 resolved = path if path.startswith("/api/") else f"/api{path}"
                 return transform(resolved) if transform else resolved
         return default
+
+    def _review_id_template(self) -> str | None:
+        """Probe OpenAPI for Frigate 0.18's /api/review/{review_id}/clip.mp4 route."""
+        if self._review_id_clip_template is _UNSET:
+            with self._openapi_lock:
+                if self._review_id_clip_template is _UNSET:
+                    self._review_id_clip_template = self._resolve_template(
+                        lambda p: (
+                            p.endswith("/clip.mp4")
+                            and "/review/" in p
+                            and ("{review_id}" in p or "{id}" in p)
+                            and p.count("{") == 1
+                            and p.count("}") == 1
+                        ),
+                        None,
+                        transform=lambda p: p.replace("{id}", "{review_id}"),
+                    )
+        return self._review_id_clip_template  # type: ignore[return-value]
 
     def clip_url(self, event_id: str) -> str:
         """Clip URL for an event, from the server's own OpenAPI when reachable.
@@ -354,8 +417,19 @@ class FrigateClient:
                     )
         return self._clip_template.format(event_id=quote(event_id, safe=""))
 
-    def review_clip_url(self, camera: str, start_ts: float, end_ts: float) -> str:
-        """Recording clip URL for a review segment, probed from OpenAPI with fallback."""
+    def review_clip_url(
+        self,
+        camera: str,
+        start_ts: float,
+        end_ts: float,
+        review_id: str | None = None,
+    ) -> str:
+        """Clip URL for a review segment, preferring Frigate 0.18's review-ID route
+        when advertised by OpenAPI and falling back to the recording-range route."""
+        if review_id:
+            by_id = self._review_id_template()
+            if by_id is not None:
+                return by_id.format(review_id=quote(review_id, safe=""))
         if self._review_clip_template is None:
             with self._openapi_lock:
                 if self._review_clip_template is None:
@@ -377,8 +451,52 @@ class FrigateClient:
 
     def event_clip_url(self, event: RecapEvent) -> str:
         if event.source == "review" and event.end_time is not None:
-            return self.review_clip_url(event.camera, event.start_time, event.end_time)
+            return self.review_clip_url(
+                event.camera, event.start_time, event.end_time, review_id=event.id or None
+            )
         return self.clip_url(event.id)
+
+    def snapshot_url(self, event_id: str) -> str:
+        """Snapshot JPEG URL for an event, probed from OpenAPI with fallback."""
+        if self._snapshot_template is None:
+            with self._openapi_lock:
+                if self._snapshot_template is None:
+                    self._snapshot_template = self._resolve_template(
+                        lambda p: p.endswith("/snapshot.jpg") and "{event_id}" in p,
+                        SNAPSHOT_TEMPLATE,
+                    )
+        return self._snapshot_template.format(event_id=quote(event_id, safe=""))
+
+    def recording_snapshot_url(self, camera: str, frame_time: float) -> str:
+        """Recording-frame snapshot URL for a review item lacking a linked event ID."""
+        if self._recording_snapshot_template is None:
+            with self._openapi_lock:
+                if self._recording_snapshot_template is None:
+                    self._recording_snapshot_template = self._resolve_template(
+                        lambda p: (
+                            "/recordings/" in p
+                            and ("{camera}" in p or "{camera_name}" in p)
+                            and "{frame_time}" in p
+                            and "snapshot" in p
+                        ),
+                        RECORDING_SNAPSHOT_TEMPLATE,
+                        transform=lambda p: (
+                            p.replace("{camera_name}", "{camera}")
+                            .replace("{format}", "jpg")
+                            .replace("{extension}", "jpg")
+                        ),
+                    )
+        return self._recording_snapshot_template.format(
+            camera=quote(camera, safe=""),
+            frame_time=_format_ts(frame_time),
+        )
+
+    def event_snapshot_url(self, event: RecapEvent) -> str:
+        if event.source == "review":
+            if event.detection_id:
+                return self.snapshot_url(event.detection_id)
+            return self.recording_snapshot_url(event.camera, event.start_time)
+        return self.snapshot_url(event.id)
 
     def _get(self, path: str, params: dict | None = None) -> httpx.Response:
         last_error: Exception | None = None
@@ -618,10 +736,17 @@ class FrigateClient:
         start_ts: float,
         end_ts: float,
         dest_path: str,
+        review_id: str | None = None,
     ) -> bool:
         """Download a review segment clip, retrying transient failures."""
-        return self._download_url(self.review_clip_url(camera, start_ts, end_ts), dest_path)
+        return self._download_url(
+            self.review_clip_url(camera, start_ts, end_ts, review_id=review_id), dest_path
+        )
 
     def download_event_clip(self, event: RecapEvent, dest_path: str) -> bool:
         """Download the clip for either a legacy event or a review item."""
         return self._download_url(self.event_clip_url(event), dest_path)
+
+    def download_event_snapshot(self, event: RecapEvent, dest_path: str) -> bool:
+        """Download a snapshot image for snapshot Ken Burns fallback."""
+        return self._download_url(self.event_snapshot_url(event), dest_path)

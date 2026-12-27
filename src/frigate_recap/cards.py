@@ -58,6 +58,12 @@ def resolve_font(explicit: str | None = None) -> str | None:
     return None
 
 
+def _range_span(day: date, end_day: date | None) -> tuple[str, int] | None:
+    if end_day is not None and end_day > day:
+        return f"{day.isoformat()} to {end_day.isoformat()}", (end_day - day).days + 1
+    return None
+
+
 def draw_title_card(
     path: str,
     day: date,
@@ -65,8 +71,15 @@ def draw_title_card(
     camera_count: int,
     font_path: str | None,
     filter_note: str | None = None,
+    end_day: date | None = None,
 ) -> None:
-    weekday = day.strftime("%A, %d %B %Y").lstrip("0")
+    span_info = _range_span(day, end_day)
+    if span_info is not None:
+        headline, span = span_info
+        subline = f"{span} days"
+    else:
+        headline = day.isoformat()
+        subline = day.strftime("%A, %d %B %Y").lstrip("0")
     if event_count == 1:
         body = "1 event"
     else:
@@ -77,8 +90,8 @@ def draw_title_card(
         path,
         CardText(
             kicker="FRIGATE RECAP",
-            headline=day.isoformat(),
-            subline=weekday,
+            headline=headline,
+            subline=subline,
             rows=rows,
             footnote="frigate NVR",
         ),
@@ -120,12 +133,19 @@ def draw_end_card(
     per_camera: dict[str, int],
     per_label: dict[str, int],
     font_path: str | None,
+    end_day: date | None = None,
 ) -> None:
+    span_info = _range_span(day, end_day)
+    kicker, headline = (
+        (span_info[0], f"{span_info[1]} DAYS IN NUMBERS")
+        if span_info is not None
+        else (day.isoformat(), "DAY IN NUMBERS")
+    )
     _write_card(
         path,
         CardText(
-            kicker=day.isoformat(),
-            headline="DAY IN NUMBERS",
+            kicker=kicker,
+            headline=headline,
             subline=f"{included} clip{'s' if included != 1 else ''} in this recap",
             rows=end_card_rows(per_camera, per_label, skipped),
             footnote="made with frigate-recap",
@@ -134,18 +154,21 @@ def draw_end_card(
     )
 
 
-def draw_quiet_card(path: str, day: date, font_path: str | None) -> None:
-    _write_card(
-        path,
-        CardText(
-            kicker="FRIGATE RECAP",
-            headline="Quiet day",
-            subline=f"No events recorded on {day.isoformat()}",
-            rows=(),
-            footnote="made with frigate-recap",
-        ),
-        font_path,
+def draw_quiet_card(
+    path: str,
+    day: date,
+    font_path: str | None,
+    end_day: date | None = None,
+) -> None:
+    span_info = _range_span(day, end_day)
+    headline = "Quiet period" if span_info is not None else "Quiet day"
+    subline = (
+        f"No events recorded from {span_info[0]}"
+        if span_info is not None
+        else f"No events recorded on {day.isoformat()}"
     )
+    card = CardText("FRIGATE RECAP", headline, subline, (), "made with frigate-recap")
+    _write_card(path, card, font_path)
 
 
 def _write_card(path: str, text: CardText, font_path: str | None) -> None:
@@ -164,25 +187,27 @@ def _write_card(path: str, text: CardText, font_path: str | None) -> None:
     draw = ImageDraw.Draw(img)
     draw.rectangle([(0, 0), (24, OUT_HEIGHT)], fill=ACCENT)
 
-    def row_font(value: str):
-        # camera names come from user config and can be long; shrink rather
-        # than run off the right edge
-        font = fonts["row"]
-        while draw.textlength(value, font=font) > OUT_WIDTH - 200 and font.size > 18:
-            font = ImageFont.truetype(font_path, font.size - 2)
-        return font
-
     y = 190
     x = 140
+    max_text_width = OUT_WIDTH - x * 2
+
+    def fit_font(value: str, base_font, min_size: int = 18):
+        # Multi-day date ranges and long camera names can exceed 1920px; shrink
+        # cleanly rather than clipping off the right edge.
+        font = base_font
+        while draw.textlength(value, font=font) > max_text_width and font.size > min_size:
+            font = ImageFont.truetype(font_path, max(min_size, font.size - 4 if font.size > 60 else font.size - 2))
+        return font
+
     draw.text((x, y), text.kicker, font=fonts["kicker"], fill=ACCENT)
     y += 78
-    draw.text((x, y), text.headline, font=fonts["headline"], fill=FG)
+    draw.text((x, y), text.headline, font=fit_font(text.headline, fonts["headline"], min_size=48), fill=FG)
     y += 196
-    draw.text((x, y), text.subline, font=fonts["subline"], fill=MUTED)
+    draw.text((x, y), text.subline, font=fit_font(text.subline, fonts["subline"], min_size=24), fill=MUTED)
     y += 108
 
     for row in text.rows:
-        draw.text((x, y), row, font=row_font(row), fill=FG if row else RULE)
+        draw.text((x, y), row, font=fit_font(row, fonts["row"], min_size=18), fill=FG if row else RULE)
         y += 58
 
     draw.text((x, OUT_HEIGHT - 90), text.footnote, font=fonts["footnote"], fill=MUTED)

@@ -4,7 +4,7 @@ from __future__ import annotations
 import json
 from datetime import date, datetime, timezone
 
-from .config import RecapConfig
+from .config import RecapConfig, format_time_of_day
 from .frigate import RecapEvent, SkippedEvent
 
 SCHEMA_VERSION = 1
@@ -66,6 +66,10 @@ def build_manifest(
     expected_duration: float | None = None,
     wall_seconds: float | None = None,
     delivery: list[dict] | None = None,
+    encoder: str = "libx264",
+    hwdecode: bool = False,
+    trim_starts: dict[str, float] | None = None,
+    mqtt: dict | None = None,
 ) -> dict:
     per_camera: dict[str, dict[str, int]] = {}
     per_label: dict[str, int] = {}
@@ -78,13 +82,28 @@ def build_manifest(
         cam["skipped"] += 1
 
     clip_seconds = clip_seconds or {}
+    trim_starts = trim_starts or {}
 
     return {
         "schema_version": SCHEMA_VERSION,
         "generated_at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
         "frigate_url": cfg.base_url,
-        "day": cfg.day.isoformat(),
+        "day": cfg.date_label,
+        **(
+            {
+                "date_range": {
+                    "from": cfg.day.isoformat(),
+                    "to": cfg.effective_end_day.isoformat(),
+                    "days": cfg.day_count,
+                }
+            }
+            if cfg.is_multi_day
+            else {}
+        ),
         "timezone": cfg.tz_name or "local",
+        "encoder": encoder,
+        "hwaccel_requested": cfg.hwaccel,
+        **({"hwdecode": True} if hwdecode else {}),
         "filters": {
             "source": cfg.source,
             "severity": cfg.effective_severity,
@@ -95,6 +114,10 @@ def build_manifest(
             "max_clip_seconds": cfg.max_clip_seconds,
             "max_clips": cfg.max_clips,
             "max_size_mb": cfg.max_size_mb,
+            **({"since": format_time_of_day(cfg.since_time)} if cfg.since_time is not None else {}),
+            **({"until": format_time_of_day(cfg.until_time)} if cfg.until_time is not None else {}),
+            **({"trim_overlaps": True} if cfg.trim_overlaps else {}),
+            **({"snapshot_fallback": True} if cfg.snapshot_fallback else {}),
         },
         "stats": stats,
         "wall_seconds": round(wall_seconds, 1) if wall_seconds is not None else None,
@@ -109,6 +132,8 @@ def build_manifest(
                 "duration_seconds": round(event.duration, 3) if event.duration is not None else None,
                 "clip_seconds": round(clip_seconds[event.id], 3) if event.id in clip_seconds else None,
                 "score": event.score,
+                **({"media": "snapshot"} if event.uses_snapshot else {}),
+                **({"trim_start_seconds": round(trim_starts[event.id], 3)} if trim_starts.get(event.id, 0.0) > 0 else {}),
                 **({"severity": event.severity} if event.severity is not None else {}),
                 **({"title": event.title} if event.title else {}),
                 **({"description": event.description} if event.description else {}),
@@ -131,6 +156,7 @@ def build_manifest(
             "fps": 30,
         },
         **({"delivery": delivery} if delivery is not None else {}),
+        **({"mqtt": mqtt} if mqtt is not None else {}),
         **({"versions": versions} if versions else {}),
         **({"note": note} if note else {}),
     }

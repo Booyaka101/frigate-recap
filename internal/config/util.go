@@ -2,6 +2,8 @@ package config
 
 import (
 	"context"
+	"crypto/tls"
+	"crypto/x509"
 	"fmt"
 	"math"
 	"net/url"
@@ -103,14 +105,19 @@ func RoundDecimals(val float64, prec int) float64 {
 	return out
 }
 
-// ParseRetryAfter parses a numeric Retry-After header clamped to [0, capSec].
-func ParseRetryAfter(header string, capSec float64) (float64, bool) {
-	trimmed := strings.TrimSpace(header)
-	if trimmed == "" {
-		return 0, false
+// ParseBoolEnv parses common truthy environment variable values.
+func ParseBoolEnv(raw string) bool {
+	switch strings.ToLower(strings.TrimSpace(raw)) {
+	case "1", "true", "yes", "on":
+		return true
+	default:
+		return false
 	}
-	delay, err := strconv.ParseFloat(trimmed, 64)
-	if err != nil || !IsFinite(delay) {
+}
+
+// ClampRetryAfter clamps a finite retry delay in seconds to [0, capSec].
+func ClampRetryAfter(delay, capSec float64) (float64, bool) {
+	if !IsFinite(delay) {
 		return 0, false
 	}
 	if delay < 0 {
@@ -120,6 +127,19 @@ func ParseRetryAfter(header string, capSec float64) (float64, bool) {
 		return capSec, true
 	}
 	return delay, true
+}
+
+// ParseRetryAfter parses a numeric Retry-After header clamped to [0, capSec].
+func ParseRetryAfter(header string, capSec float64) (float64, bool) {
+	trimmed := strings.TrimSpace(header)
+	if trimmed == "" {
+		return 0, false
+	}
+	delay, err := strconv.ParseFloat(trimmed, 64)
+	if err != nil {
+		return 0, false
+	}
+	return ClampRetryAfter(delay, capSec)
 }
 
 // IsFinite reports whether v is neither NaN nor infinite.
@@ -134,6 +154,68 @@ func IsHTTPURL(raw string) bool {
 		return false
 	}
 	return (u.Scheme == "http" || u.Scheme == "https") && u.Hostname() != ""
+}
+
+// RedactBaseURL strips userinfo, query parameters, and fragments from a base URL while keeping any path prefix.
+func RedactBaseURL(raw string) string {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return ""
+	}
+	u, err := url.Parse(trimmed)
+	if err != nil || u.Scheme == "" || u.Hostname() == "" {
+		if strings.Contains(trimmed, "@") {
+			return "[REDACTED]"
+		}
+		return strings.TrimRight(trimmed, "/")
+	}
+	u.User = nil
+	u.RawQuery = ""
+	u.Fragment = ""
+	return strings.TrimRight(u.String(), "/")
+}
+
+// EffectiveTZName returns tzName when set, or time.Local's name when it is a valid IANA zone.
+func EffectiveTZName(tzName string) string {
+	if trimmed := strings.TrimSpace(tzName); trimmed != "" {
+		return trimmed
+	}
+	localName := time.Local.String()
+	if localName == "" || localName == "Local" {
+		return ""
+	}
+	if _, err := time.LoadLocation(localName); err != nil {
+		return ""
+	}
+	return localName
+}
+
+// BuildTLSConfig builds a TLS 1.2+ config optionally trusting an extra PEM CA bundle or skipping verification.
+func BuildTLSConfig(caCertPath string, insecure bool, serverName string) (*tls.Config, error) {
+	caPath := strings.TrimSpace(caCertPath)
+	if caPath == "" && !insecure && serverName == "" {
+		return nil, nil
+	}
+	tlsCfg := &tls.Config{
+		MinVersion:         tls.VersionTLS12,
+		InsecureSkipVerify: insecure,
+		ServerName:         serverName,
+	}
+	if caPath != "" {
+		pemBytes, err := os.ReadFile(caPath)
+		if err != nil {
+			return nil, fmt.Errorf("cannot read CA cert %q: %w", caPath, err)
+		}
+		pool, err := x509.SystemCertPool()
+		if err != nil || pool == nil {
+			pool = x509.NewCertPool()
+		}
+		if !pool.AppendCertsFromPEM(pemBytes) {
+			return nil, fmt.Errorf("no valid PEM certificates found in CA cert %q", caPath)
+		}
+		tlsCfg.RootCAs = pool
+	}
+	return tlsCfg, nil
 }
 
 // FormatCompactFloat formats floats like Python's :g specifier for filter lines.

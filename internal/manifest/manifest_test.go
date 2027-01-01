@@ -82,4 +82,46 @@ func TestFilterSummaryAndBuildManifest(t *testing.T) {
 	if bytes.Contains(raw, []byte(`\u003c`)) {
 		t.Fatalf("manifest escaped '<': %s", raw)
 	}
+
+	// BaseURL userinfo redaction and atomic write overwrite without leftover temp files.
+	redDoc := BuildManifest(BuildInput{
+		Cfg: config.RecapConfig{
+			BaseURL: "https://admin:secret@frigate.lan:8971/",
+			Day:     config.Date{Year: 2026, Month: 12, Day: 31},
+			TZName:  "America/New_York",
+		},
+	})
+	if redDoc["frigate_url"] != "https://frigate.lan:8971" {
+		t.Fatalf("frigate_url leaked credentials: %v", redDoc["frigate_url"])
+	}
+	tmpDir := t.TempDir()
+	target := filepath.Join(tmpDir, "recap.json")
+	if err := Write(target, map[string]any{"v": 1}); err != nil {
+		t.Fatal(err)
+	}
+	if err := Write(target, redDoc); err != nil {
+		t.Fatal(err)
+	}
+	entries, err := os.ReadDir(tmpDir)
+	if err != nil || len(entries) != 1 || entries[0].Name() != "recap.json" {
+		t.Fatalf("unexpected files after atomic write: %v err=%v", entries, err)
+	}
+
+	// Non-UTC day key filtering prevents double-counting across two UTC dates.
+	ny, err := config.ResolveTZ("America/New_York")
+	if err != nil {
+		t.Fatal(err)
+	}
+	nyStart, nyEnd, err := config.DateRangeWindow(config.Date{Year: 2026, Month: 12, Day: 31}, config.Date{Year: 2026, Month: 12, Day: 31}, ny, nil, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	nyRows := []map[string]any{
+		{"day": "2026-12-31", "camera": "front_door", "label": "person", "count": 3.0},
+		{"day": "2027-01-01", "camera": "front_door", "label": "person", "count": 7.0},
+	}
+	evNY, _ := CountSummary(FilterSummaryRowsInTZ(nyRows, nyStart, nyEnd, ny, "", nil))
+	if evNY != 3 {
+		t.Fatalf("expected 3 events for NY 2026-12-31, got %d", evNY)
+	}
 }

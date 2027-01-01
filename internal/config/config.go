@@ -265,6 +265,10 @@ type RecapConfig struct {
 	UntilTime         *TimeOfDay
 	APIKey            string
 	BearerToken       string
+	FrigateUser       string
+	FrigatePassword   string
+	CACert            string
+	InsecureTLS       bool
 	Source            string
 	Severity          string
 	Camera            string
@@ -356,12 +360,23 @@ func (c RecapConfig) ManifestName() string {
 }
 
 func boolFromEnv(name string) bool {
-	switch strings.ToLower(strings.TrimSpace(os.Getenv(name))) {
-	case "1", "true", "yes", "on":
-		return true
-	default:
-		return false
-	}
+	return ParseBoolEnv(os.Getenv(name))
+}
+
+func FrigateUserFromEnv() string {
+	return strings.TrimSpace(os.Getenv("FRIGATE_USER"))
+}
+
+func FrigatePasswordFromEnv() string {
+	return os.Getenv("FRIGATE_PASSWORD")
+}
+
+func CACertFromEnv() string {
+	return strings.TrimSpace(os.Getenv("FRIGATE_CA_CERT"))
+}
+
+func InsecureTLSFromEnv() bool {
+	return boolFromEnv("FRIGATE_INSECURE_TLS")
 }
 
 func BaseURLFromEnv() string {

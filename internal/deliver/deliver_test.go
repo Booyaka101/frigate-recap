@@ -91,4 +91,49 @@ func TestDeliverRetryAndTelegramOKFalse(t *testing.T) {
 	}
 }
 
+func TestTelegram429JSONRetryAfter(t *testing.T) {
+	video := filepath.Join(t.TempDir(), "recap.mp4")
+	if err := os.WriteFile(video, []byte("mp4bytes"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	var hits atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch hits.Add(1) {
+		case 1:
+			w.WriteHeader(http.StatusTooManyRequests)
+			_, _ = w.Write([]byte(`{"ok":false,"description":"Too Many Requests","parameters":{"retry_after":3}}`))
+		case 2:
+			w.WriteHeader(http.StatusTooManyRequests)
+			_, _ = w.Write([]byte(`{"ok":false,"parameters":{"retry_after":99}}`))
+		default:
+			_, _ = w.Write([]byte(`{"ok":true}`))
+		}
+	}))
+	defer srv.Close()
+
+	targets, err := ResolveTargets(true, false, nil, map[string]string{
+		"TELEGRAM_BOT_TOKEN": "111:SECRETTOK",
+		"TELEGRAM_CHAT_ID":   "42",
+		"TELEGRAM_API_BASE":  srv.URL,
+	}, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var slept []time.Duration
+	results := DeliverRecap(context.Background(), targets, video, map[string]any{"day": "2026-12-31"}, Options{
+		Attempts: 3,
+		Sleep: func(_ context.Context, d time.Duration) error {
+			slept = append(slept, d)
+			return nil
+		},
+		Log: func(string) {},
+	})
+	if len(results) != 1 || !results[0].OK {
+		t.Fatalf("expected telegram success after retries, got %+v", results)
+	}
+	if len(slept) != 2 || slept[0] != 3*time.Second || slept[1] != 30*time.Second {
+		t.Fatalf("unexpected retry sleeps: %v", slept)
+	}
+}
+
 func strPtr(s string) *string { return &s }

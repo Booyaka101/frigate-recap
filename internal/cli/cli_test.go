@@ -4,8 +4,11 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"encoding/pem"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 
@@ -38,6 +41,7 @@ func TestCLIVersionErrorsAndAuthExitCodes(t *testing.T) {
 		"same_since_until":     {[]string{"--base-url", "http://127.0.0.1:1", "--since", "08:00", "--until", "08:00"}, "error: --since and --until must not be identical"},
 		"missing_telegram":     {[]string{"--base-url", "http://127.0.0.1:1", "--deliver-telegram"}, "error: --deliver-telegram requires TELEGRAM_BOT_TOKEN and TELEGRAM_CHAT_ID"},
 		"bare_webhook_missing": {[]string{"--base-url", "http://127.0.0.1:1", "--deliver-webhook", "--day", "2026-10-04"}, "error: --deliver-webhook requires a URL argument or FRIGATE_RECAP_WEBHOOK_URL"},
+		"user_without_pass":    {[]string{"--base-url", "http://127.0.0.1:1", "--frigate-user", "admin"}, "error: --frigate-user and --frigate-password must be set together"},
 	}
 	for name, tc := range errCases {
 		out.Reset()
@@ -82,5 +86,73 @@ func TestCLIVersionErrorsAndAuthExitCodes(t *testing.T) {
 	}
 	if doc["tool_version"] != config.Version || doc["day"] != "2026-10-04" {
 		t.Fatalf("unexpected plan header: %v", doc)
+	}
+}
+
+func TestCLILoginAuthTLSAndRedaction(t *testing.T) {
+	t.Setenv("FRIGATE_URL", "")
+	t.Setenv("FRIGATE_USER", "admin")
+	t.Setenv("FRIGATE_PASSWORD", "secret")
+	t.Setenv("FRIGATE_CA_CERT", "")
+	t.Setenv("FRIGATE_INSECURE_TLS", "")
+
+	var gotSummaryTZ string
+	srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/api/login" {
+			var creds map[string]string
+			_ = json.NewDecoder(r.Body).Decode(&creds)
+			if creds["user"] != "admin" || creds["password"] != "secret" {
+				w.WriteHeader(http.StatusUnauthorized)
+				return
+			}
+			http.SetCookie(w, &http.Cookie{Name: "frigate_token", Value: "jwt-ok", Path: "/", HttpOnly: true, Secure: true})
+			_, _ = w.Write([]byte(`{"success":true}`))
+			return
+		}
+		if ck, err := r.Cookie("frigate_token"); err != nil || ck.Value != "jwt-ok" {
+			w.WriteHeader(http.StatusUnauthorized)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		if r.URL.Path == "/api/events/summary" {
+			gotSummaryTZ = r.URL.Query().Get("timezone")
+			_, _ = w.Write([]byte(`[{"day":"2026-12-31","camera":"cam","label":"person","count":4},{"day":"2027-01-01","camera":"cam","label":"person","count":9}]`))
+			return
+		}
+		_, _ = w.Write([]byte(`[]`))
+	}))
+	defer srv.Close()
+
+	caPath := filepath.Join(t.TempDir(), "frigate.pem")
+	_ = os.WriteFile(caPath, pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: srv.Certificate().Raw}), 0o600)
+
+	var out, errBuf bytes.Buffer
+	missingCA := filepath.Join(t.TempDir(), "missing.pem")
+	if code := Run(context.Background(), []string{"--base-url", srv.URL, "--ca-cert", missingCA, "--plan"}, &out, &errBuf); code != ExitError || !strings.Contains(errBuf.String(), "cannot read CA cert") {
+		t.Fatalf("missing CA: code=%d stderr=%q", code, errBuf.String())
+	}
+
+	out.Reset()
+	errBuf.Reset()
+	urlWithUserinfo := strings.Replace(srv.URL, "https://", "https://u:LEAKPASS@", 1)
+	code := Run(context.Background(), []string{"--base-url", urlWithUserinfo, "--ca-cert", caPath, "--tz", "America/New_York", "--day", "2026-12-31", "--plan"}, &out, &errBuf)
+	if code != ExitOK {
+		t.Fatalf("TLS login plan failed: code=%d stderr=%q", code, errBuf.String())
+	}
+	if strings.Contains(out.String(), "LEAKPASS") || strings.Contains(errBuf.String(), "LEAKPASS") {
+		t.Fatalf("URL userinfo leaked: out=%s err=%s", out.String(), errBuf.String())
+	}
+	var doc map[string]any
+	if err := json.Unmarshal(out.Bytes(), &doc); err != nil {
+		t.Fatal(err)
+	}
+	if gotSummaryTZ != "America/New_York" || doc["stats"].(map[string]any)["events"].(float64) != 4 {
+		t.Fatalf("expected NY single-day count 4, tz=%q stats=%v", gotSummaryTZ, doc["stats"])
+	}
+
+	out.Reset()
+	errBuf.Reset()
+	if code := Run(context.Background(), []string{"--base-url", srv.URL, "--ca-cert", caPath, "--frigate-password", "wrong", "--day", "2026-12-31", "--plan"}, &out, &errBuf); code != ExitAuthOrNet {
+		t.Fatalf("wrong password: code=%d stderr=%q", code, errBuf.String())
 	}
 }

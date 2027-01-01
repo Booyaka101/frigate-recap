@@ -2,6 +2,8 @@ package config
 
 import (
 	"math"
+	"os"
+	"path/filepath"
 	"testing"
 	"time"
 )
@@ -93,5 +95,22 @@ func TestTimeOfDayDeviceAndHelpers(t *testing.T) {
 	t.Setenv("FRIGATE_RECAP_HWACCEL", "vulkan")
 	if _, err := HWAccelFromEnv(); err == nil {
 		t.Fatal("expected invalid FRIGATE_RECAP_HWACCEL error")
+	}
+	if got := RedactBaseURL("https://admin:s3cr3t@frigate.lan:8971/nvr/?k=v#frag"); got != "https://frigate.lan:8971/nvr" {
+		t.Fatalf("RedactBaseURL = %q", got)
+	}
+	if got := RedactBaseURL("not a url with@secret"); got != "[REDACTED]" {
+		t.Fatalf("RedactBaseURL malformed = %q", got)
+	}
+	if got := EffectiveTZName("America/New_York"); got != "America/New_York" {
+		t.Fatalf("EffectiveTZName = %q", got)
+	}
+	badPEM := filepath.Join(t.TempDir(), "bad.pem")
+	_ = os.WriteFile(badPEM, []byte("not pem"), 0o600)
+	if _, err := BuildTLSConfig(filepath.Join(t.TempDir(), "nope.pem"), false, ""); err == nil {
+		t.Fatal("expected missing CA file error")
+	}
+	if _, err := BuildTLSConfig(badPEM, false, ""); err == nil {
+		t.Fatal("expected invalid PEM error")
 	}
 }

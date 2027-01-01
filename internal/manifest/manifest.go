@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"math"
 	"os"
+	"path/filepath"
 	"slices"
 	"sort"
 	"time"
@@ -15,10 +16,14 @@ import (
 
 const SchemaVersion = 1
 
-// DayKeysForWindow returns the UTC YYYY-MM-DD keys overlapped by [start, end).
-func DayKeysForWindow(start, end float64) map[string]struct{} {
-	first := time.Unix(int64(math.Floor(start)), 0).UTC()
-	last := time.Unix(int64(math.Floor(end-0.001)), 0).UTC()
+// DayKeysForWindowInTZ returns the YYYY-MM-DD keys overlapped by [start, end) in loc (UTC when nil).
+func DayKeysForWindowInTZ(start, end float64, loc *time.Location) map[string]struct{} {
+	tz := loc
+	if tz == nil {
+		tz = time.UTC
+	}
+	first := time.Unix(int64(math.Floor(start)), 0).In(tz)
+	last := time.Unix(int64(math.Floor(end-0.001)), 0).In(tz)
 	firstDay := config.Date{Year: first.Year(), Month: first.Month(), Day: first.Day()}
 	lastDay := config.Date{Year: last.Year(), Month: last.Month(), Day: last.Day()}
 	keys := map[string]struct{}{}
@@ -28,9 +33,14 @@ func DayKeysForWindow(start, end float64) map[string]struct{} {
 	return keys
 }
 
-// FilterSummaryRows filters /api/events/summary rows against the UTC day keys, camera, and labels.
-func FilterSummaryRows(rows []map[string]any, start, end float64, camera string, labels []string) []map[string]any {
-	keys := DayKeysForWindow(start, end)
+// DayKeysForWindow returns the UTC YYYY-MM-DD keys overlapped by [start, end).
+func DayKeysForWindow(start, end float64) map[string]struct{} {
+	return DayKeysForWindowInTZ(start, end, time.UTC)
+}
+
+// FilterSummaryRowsInTZ filters /api/events/summary rows against day keys in loc (UTC when nil), camera, and labels.
+func FilterSummaryRowsInTZ(rows []map[string]any, start, end float64, loc *time.Location, camera string, labels []string) []map[string]any {
+	keys := DayKeysForWindowInTZ(start, end, loc)
 	var out []map[string]any
 	for _, row := range rows {
 		day, _ := row["day"].(string)
@@ -51,6 +61,11 @@ func FilterSummaryRows(rows []map[string]any, start, end float64, camera string,
 		out = append(out, row)
 	}
 	return out
+}
+
+// FilterSummaryRows filters /api/events/summary rows against the UTC day keys, camera, and labels.
+func FilterSummaryRows(rows []map[string]any, start, end float64, camera string, labels []string) []map[string]any {
+	return FilterSummaryRowsInTZ(rows, start, end, time.UTC, camera, labels)
 }
 
 // CountSummary totals event counts and distinct cameras across summary rows.
@@ -248,7 +263,7 @@ func BuildManifest(in BuildInput) map[string]any {
 	doc := map[string]any{
 		"schema_version":    SchemaVersion,
 		"generated_at":      time.Now().UTC().Format(time.RFC3339),
-		"frigate_url":       in.Cfg.BaseURL,
+		"frigate_url":       config.RedactBaseURL(in.Cfg.BaseURL),
 		"day":               in.Cfg.DateLabel(),
 		"timezone":          orLocal(in.Cfg.TZName),
 		"encoder":           encoder,
@@ -295,7 +310,7 @@ func orLocal(tz string) string {
 	return tz
 }
 
-// Write serializes manifest data as indented UTF-8 JSON with unescaped HTML characters.
+// Write atomically serializes manifest data as indented UTF-8 JSON with unescaped HTML characters.
 func Write(path string, data map[string]any) error {
 	var buf bytes.Buffer
 	enc := json.NewEncoder(&buf)
@@ -304,5 +319,35 @@ func Write(path string, data map[string]any) error {
 	if err := enc.Encode(data); err != nil {
 		return err
 	}
-	return os.WriteFile(path, buf.Bytes(), 0o644)
+	dir := filepath.Dir(path)
+	tmp, err := os.CreateTemp(dir, ".manifest-*.tmp")
+	if err != nil {
+		return err
+	}
+	tmpPath := tmp.Name()
+	cleanup := true
+	defer func() {
+		if cleanup {
+			_ = os.Remove(tmpPath)
+		}
+	}()
+	if _, err := tmp.Write(buf.Bytes()); err != nil {
+		_ = tmp.Close()
+		return err
+	}
+	if err := tmp.Sync(); err != nil {
+		_ = tmp.Close()
+		return err
+	}
+	if err := tmp.Close(); err != nil {
+		return err
+	}
+	if err := os.Chmod(tmpPath, 0o644); err != nil {
+		return err
+	}
+	if err := os.Rename(tmpPath, path); err != nil {
+		return err
+	}
+	cleanup = false
+	return nil
 }

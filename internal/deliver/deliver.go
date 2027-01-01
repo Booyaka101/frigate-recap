@@ -451,6 +451,18 @@ func requestFields(t Target, caption string, manifest map[string]any) (map[strin
 	}
 }
 
+func parseTelegramRetryAfter(body []byte, capSec float64) (float64, bool) {
+	var parsed struct {
+		Parameters struct {
+			RetryAfter *float64 `json:"retry_after"`
+		} `json:"parameters"`
+	}
+	if json.Unmarshal(body, &parsed) != nil || parsed.Parameters.RetryAfter == nil {
+		return 0, false
+	}
+	return config.ClampRetryAfter(*parsed.Parameters.RetryAfter, capSec)
+}
+
 func checkResponseError(t Target, status int, body []byte) string {
 	var parsed map[string]any
 	_ = json.Unmarshal(body, &parsed)
@@ -591,6 +603,11 @@ func deliverOne(ctx context.Context, client *http.Client, target Target, videoPa
 				if d, ok := config.ParseRetryAfter(retryAfter, 30); ok {
 					nextDelay = d
 					hasNextDelay = true
+				} else if target.Kind == "telegram" && status == http.StatusTooManyRequests {
+					if d, ok := parseTelegramRetryAfter(body, 30); ok {
+						nextDelay = d
+						hasNextDelay = true
+					}
 				}
 			}
 			continue

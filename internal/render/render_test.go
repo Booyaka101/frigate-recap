@@ -3,6 +3,7 @@ package render
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"image"
 	"image/color"
 	"image/jpeg"
@@ -258,5 +259,132 @@ func TestEndToEndFFmpegPipeline(t *testing.T) {
 	wantRoutes := []string{"/api/events/det-1/snapshot.jpg", "/api/review/rev-1/clip.mp4"}
 	if !slices.Equal(gotRoutes, wantRoutes) {
 		t.Fatalf("unexpected requested routes: %v", gotRoutes)
+	}
+}
+
+func TestNonUTCSummaryRedactionPartCleanupAndSplitErrors(t *testing.T) {
+	ny, err := config.ResolveTZ("America/New_York")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t0 := float64(time.Date(2026, 12, 31, 20, 0, 0, 0, ny).Unix())
+	var summaryTZ string
+	var mu sync.Mutex
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch r.URL.Path {
+		case "/api/events":
+			if r.URL.Query().Get("offset") != "0" {
+				_, _ = w.Write([]byte(`[]`))
+				return
+			}
+			_ = json.NewEncoder(w).Encode([]map[string]any{
+				{"id": "e1", "camera": "cam_a", "label": "person", "start_time": t0, "end_time": t0 + 4, "has_clip": true},
+				{"id": "e2", "camera": "cam_b", "label": "car", "start_time": t0 + 10, "end_time": t0 + 14, "has_clip": true},
+			})
+		case "/api/events/summary":
+			mu.Lock()
+			summaryTZ = r.URL.Query().Get("timezone")
+			mu.Unlock()
+			_ = json.NewEncoder(w).Encode([]map[string]any{
+				{"day": "2026-12-31", "camera": "cam_a", "label": "person", "count": 2.0},
+				{"day": "2026-12-31", "camera": "cam_b", "label": "car", "count": 1.0},
+				{"day": "2027-01-01", "camera": "cam_a", "label": "person", "count": 9.0},
+			})
+		case "/api/events/e1/clip.mp4", "/api/events/e2/clip.mp4":
+			_, _ = w.Write([]byte("clip"))
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+
+	font := cards.ResolveFont("")
+	if font == "" {
+		t.Skip("no TrueType font installed")
+	}
+
+	// Non-UTC EventSummary query & exact single-day count + redacted plan base_url.
+	redactedBase := strings.Replace(srv.URL, "http://", "http://user:TOPSECRET@", 1)
+	cfg := config.RecapConfig{
+		BaseURL: redactedBase, Day: config.Date{Year: 2026, Month: 12, Day: 31}, TZName: "America/New_York",
+		Source: "events", MaxClipSeconds: 15, TitleSeconds: 1.5, EndSeconds: 1.5, XfadeSeconds: 0.4,
+		HWAccel: "none", OutDir: t.TempDir(), FontPath: font,
+	}
+	plan, err := PlanRecap(context.Background(), cfg, frigate.NewClient(srv.URL, "", ""), Options{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	mu.Lock()
+	gotTZ := summaryTZ
+	mu.Unlock()
+	if gotTZ != "America/New_York" {
+		t.Fatalf("expected timezone=America/New_York, got %q", gotTZ)
+	}
+	stats := plan["stats"].(map[string]any)
+	if stats["events"] != 3 {
+		t.Fatalf("expected single-day NY count=3 (not double-counted), got %v", stats)
+	}
+	if strings.Contains(plan["base_url"].(string), "TOPSECRET") {
+		t.Fatalf("plan leaked credentials: %v", plan["base_url"])
+	}
+
+	// Stale .part MP4 removed when final concat fails.
+	failDir := t.TempDir()
+	cfg.OutDir = failDir
+	var logs []string
+	_, err = RenderRecap(context.Background(), cfg, frigate.NewClient(srv.URL, "", ""), Options{
+		Log: func(s string) { logs = append(logs, s) },
+		ProbeClip: func(_ context.Context, _, p string) (normalize.ClipInfo, error) {
+			return normalize.ClipInfo{Path: p, Duration: 4, Width: 1280, Height: 720}, nil
+		},
+		FFmpegVersion: func(context.Context, string) string { return "test" },
+		RunCmd: func(_ context.Context, argv []string, what string) error {
+			dst := argv[len(argv)-1]
+			if err := os.WriteFile(dst, []byte("partial"), 0o644); err != nil {
+				return err
+			}
+			if what == "final concat" {
+				return &normalize.RenderError{Message: "boom"}
+			}
+			return nil
+		},
+	})
+	if err == nil {
+		t.Fatal("expected final concat failure")
+	}
+	if strings.Contains(strings.Join(logs, "\n"), "TOPSECRET") {
+		t.Fatalf("render logs leaked credentials: %v", logs)
+	}
+	entries, _ := os.ReadDir(failDir)
+	if len(entries) != 0 {
+		t.Fatalf("stale .part file left behind: %v", entries)
+	}
+
+	// Split-by-camera aggregates multiple post-render errors with errors.Join.
+	badHook := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusBadRequest)
+	}))
+	defer badHook.Close()
+	hookURL := badHook.URL + "/hook"
+	cfg.OutDir = t.TempDir()
+	cfg.SplitByCamera = true
+	cfg.DeliverWebhook = &hookURL
+	_, err = RenderRecap(context.Background(), cfg, frigate.NewClient(srv.URL, "", ""), Options{
+		Log: func(string) {},
+		ProbeClip: func(_ context.Context, _, p string) (normalize.ClipInfo, error) {
+			return normalize.ClipInfo{Path: p, Duration: 4, Width: 1280, Height: 720}, nil
+		},
+		FFmpegVersion: func(context.Context, string) string { return "test" },
+		RunCmd: func(_ context.Context, argv []string, _ string) error {
+			return os.WriteFile(argv[len(argv)-1], []byte("fake"), 0o644)
+		},
+	})
+	if err == nil {
+		t.Fatal("expected joined post-render error")
+	}
+	var joined interface{ Unwrap() []error }
+	if !errors.As(err, &joined) || len(joined.Unwrap()) != 2 {
+		t.Fatalf("expected 2 joined postErrors, got %T: %v", err, err)
 	}
 }

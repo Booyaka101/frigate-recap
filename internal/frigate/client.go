@@ -1,14 +1,17 @@
 package frigate
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
 	"net/http"
+	"net/http/cookiejar"
 	"net/url"
 	"os"
+	"sort"
 	"strconv"
 	"strings"
 	"sync"
@@ -28,15 +31,31 @@ const (
 
 var openAPICandidates = []string{"/api/openapi.json", "/openapi.json"}
 
-// Client talks to Frigate's REST API with retries and OpenAPI route discovery.
+// ClientOptions configures Frigate HTTP authentication, TLS, and logging.
+type ClientOptions struct {
+	APIKey      string
+	BearerToken string
+	Username    string
+	Password    string
+	CACert      string
+	InsecureTLS bool
+	HTTP        *http.Client
+	Log         func(string)
+}
+
+// Client talks to Frigate's REST API with retries, cookie login, and OpenAPI route discovery.
 type Client struct {
 	BaseURL     string
 	APIKey      string
 	BearerToken string
+	Username    string
+	Password    string
 	HTTP        *http.Client
 	Attempts    int
 	Sleep       func(context.Context, time.Duration) error
+	Log         func(string)
 
+	// Lock ordering: always acquire mu before authMu when both are needed.
 	mu                        sync.Mutex
 	openAPIPaths              map[string]any
 	openAPIProbed             bool
@@ -46,18 +65,58 @@ type Client struct {
 	reviewIDProbed            bool
 	snapshotTemplate          string
 	recordingSnapshotTemplate string
+
+	authMu   sync.Mutex
+	authGen  uint64
+	loggedIn bool
 }
 
-// NewClient constructs a Frigate HTTP client with standard timeouts and retries.
+// NewClient constructs a Frigate HTTP client with standard timeouts, cookie jar, and retries.
 func NewClient(baseURL, apiKey, bearerToken string) *Client {
+	jar, _ := cookiejar.New(nil)
 	return &Client{
 		BaseURL:     strings.TrimRight(baseURL, "/"),
 		APIKey:      apiKey,
 		BearerToken: bearerToken,
-		HTTP:        &http.Client{Timeout: 30 * time.Second},
+		HTTP:        &http.Client{Timeout: 30 * time.Second, Jar: jar},
 		Attempts:    config.DefaultRetryAttempts,
 		Sleep:       config.SleepWithContext,
 	}
+}
+
+// NewClientWithOptions constructs a Frigate HTTP client with optional /api/login cookie auth and TLS settings.
+func NewClientWithOptions(baseURL string, opts ClientOptions) (*Client, error) {
+	if (opts.Username == "") != (opts.Password == "") {
+		return nil, fmt.Errorf("Frigate username and password must be set together")
+	}
+	httpClient := opts.HTTP
+	if httpClient == nil {
+		tlsCfg, err := config.BuildTLSConfig(opts.CACert, opts.InsecureTLS, "")
+		if err != nil {
+			return nil, err
+		}
+		httpClient = &http.Client{Timeout: 30 * time.Second}
+		if tlsCfg != nil {
+			tr := http.DefaultTransport.(*http.Transport).Clone()
+			tr.TLSClientConfig = tlsCfg
+			httpClient.Transport = tr
+		}
+	}
+	if httpClient.Jar == nil {
+		jar, _ := cookiejar.New(nil)
+		httpClient.Jar = jar
+	}
+	return &Client{
+		BaseURL:     strings.TrimRight(baseURL, "/"),
+		APIKey:      opts.APIKey,
+		BearerToken: opts.BearerToken,
+		Username:    opts.Username,
+		Password:    opts.Password,
+		HTTP:        httpClient,
+		Attempts:    config.DefaultRetryAttempts,
+		Sleep:       config.SleepWithContext,
+		Log:         opts.Log,
+	}, nil
 }
 
 func (c *Client) attempts() int {
@@ -92,26 +151,162 @@ func (c *Client) newRequest(ctx context.Context, rawPath string, params url.Valu
 	return req, nil
 }
 
-func (c *Client) fetchOpenAPIPathsLocked(ctx context.Context) map[string]any {
-	if c.openAPIProbed {
-		return c.openAPIPaths
+func (c *Client) hasCredentials() bool {
+	return c.Username != "" && c.Password != ""
+}
+
+func (c *Client) currentAuthGen() uint64 {
+	c.authMu.Lock()
+	defer c.authMu.Unlock()
+	return c.authGen
+}
+
+func (c *Client) redactError(err error) string {
+	if err == nil {
+		return ""
 	}
-	c.openAPIProbed = true
-	c.openAPIPaths = map[string]any{}
-	for _, candidate := range openAPICandidates {
-		req, err := c.newRequest(ctx, candidate, nil)
+	msg := err.Error()
+	var pairs []string
+	redactedBase := config.RedactBaseURL(c.BaseURL)
+	if c.BaseURL != "" && redactedBase != "" && redactedBase != c.BaseURL {
+		pairs = append(pairs, c.BaseURL, redactedBase)
+	}
+	if u, parseErr := url.Parse(c.BaseURL); parseErr == nil && u.User != nil {
+		if pw, ok := u.User.Password(); ok && pw != "" {
+			pairs = append(pairs, pw, "[REDACTED]")
+		}
+		if user := u.User.Username(); user != "" {
+			pairs = append(pairs, user, "[REDACTED]")
+		}
+	}
+	for _, secret := range []string{c.Password, c.BearerToken, c.APIKey} {
+		if secret != "" {
+			pairs = append(pairs, secret, "[REDACTED]")
+		}
+	}
+	if len(pairs) > 0 {
+		msg = strings.NewReplacer(pairs...).Replace(msg)
+	}
+	return msg
+}
+
+// ensureJar attaches a CookieJar if a caller swapped Client.HTTP after construction.
+func (c *Client) ensureJar() {
+	c.authMu.Lock()
+	defer c.authMu.Unlock()
+	if c.HTTP != nil && c.HTTP.Jar == nil {
+		jar, _ := cookiejar.New(nil)
+		c.HTTP.Jar = jar
+	}
+}
+
+func (c *Client) login(ctx context.Context, failedGen uint64, force bool) error {
+	if !c.hasCredentials() {
+		return nil
+	}
+	c.ensureJar()
+	c.authMu.Lock()
+	defer c.authMu.Unlock()
+	if force {
+		if c.authGen != failedGen {
+			return nil
+		}
+	} else if c.loggedIn {
+		return nil
+	}
+	payload, err := json.Marshal(map[string]string{
+		"user":     c.Username,
+		"password": c.Password,
+	})
+	if err != nil {
+		return err
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, c.BaseURL+"/api/login", bytes.NewReader(payload))
+	if err != nil {
+		return &Error{Kind: ErrUnreachable, Message: fmt.Sprintf("unreachable API: %s", c.redactError(err))}
+	}
+	req.Header.Set("Content-Type", "application/json")
+	resp, err := c.HTTP.Do(req)
+	if err != nil {
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
+		return &Error{Kind: ErrUnreachable, Message: fmt.Sprintf("unreachable API: %s", c.redactError(err))}
+	}
+	_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 64<<10))
+	status := resp.StatusCode
+	_ = resp.Body.Close()
+	if status == http.StatusUnauthorized || status == http.StatusForbidden {
+		return &Error{Kind: ErrAuth, Message: fmt.Sprintf("auth failed: HTTP %d", status)}
+	}
+	if status < 200 || status >= 300 {
+		return &Error{Kind: ErrAPI, Message: fmt.Sprintf("login failed: HTTP %d", status)}
+	}
+	c.loggedIn = true
+	c.authGen++
+	return nil
+}
+
+func (c *Client) doAuthedRequest(ctx context.Context, rawPath string, params url.Values, headers map[string]string) (*http.Response, error) {
+	if err := c.login(ctx, 0, false); err != nil {
+		return nil, err
+	}
+	reauthed := false
+	for {
+		gen := c.currentAuthGen()
+		req, err := c.newRequest(ctx, rawPath, params)
 		if err != nil {
-			continue
+			return nil, err
+		}
+		for k, v := range headers {
+			req.Header.Set(k, v)
 		}
 		resp, err := c.HTTP.Do(req)
 		if err != nil {
+			return nil, err
+		}
+		if resp.StatusCode == http.StatusUnauthorized && c.hasCredentials() && !reauthed {
+			_ = resp.Body.Close()
+			reauthed = true
+			if err := c.login(ctx, gen, true); err != nil {
+				return nil, err
+			}
+			continue
+		}
+		return resp, nil
+	}
+}
+
+func (c *Client) fetchOpenAPIPathsLocked(ctx context.Context) (map[string]any, bool, error) {
+	if c.openAPIProbed {
+		return c.openAPIPaths, true, nil
+	}
+	definitive := true
+	for _, candidate := range openAPICandidates {
+		resp, err := c.doAuthedRequest(ctx, candidate, nil, nil)
+		if err != nil {
+			if ctx.Err() != nil {
+				return nil, false, ctx.Err()
+			}
+			var fe *Error
+			if errors.As(err, &fe) {
+				return nil, false, fe
+			}
+			definitive = false
 			continue
 		}
 		body, readErr := io.ReadAll(io.LimitReader(resp.Body, 4<<20))
 		ct := resp.Header.Get("Content-Type")
 		status := resp.StatusCode
 		_ = resp.Body.Close()
-		if readErr != nil || status != http.StatusOK || !strings.Contains(ct, "json") {
+		if status == http.StatusUnauthorized || status == http.StatusForbidden {
+			return nil, false, &Error{Kind: ErrAuth, Message: fmt.Sprintf("auth failed: HTTP %d", status)}
+		}
+		if readErr != nil || status == http.StatusTooManyRequests || status >= 500 {
+			definitive = false
+			continue
+		}
+		if status != http.StatusOK || !strings.Contains(ct, "json") {
 			continue
 		}
 		var doc map[string]any
@@ -120,34 +315,48 @@ func (c *Client) fetchOpenAPIPathsLocked(ctx context.Context) map[string]any {
 		}
 		if paths, ok := doc["paths"].(map[string]any); ok {
 			c.openAPIPaths = paths
-			return paths
+			c.openAPIProbed = true
+			return paths, true, nil
 		}
 	}
-	return c.openAPIPaths
+	if definitive {
+		c.openAPIPaths = map[string]any{}
+		c.openAPIProbed = true
+		return c.openAPIPaths, true, nil
+	}
+	return map[string]any{}, false, nil
 }
 
-func (c *Client) resolveTemplateLocked(ctx context.Context, match func(string) bool, fallback string, transform func(string) string) string {
-	for p := range c.fetchOpenAPIPathsLocked(ctx) {
+func (c *Client) resolveTemplateLocked(ctx context.Context, match func(string) bool, fallback string, transform func(string) string) (string, bool, error) {
+	paths, cacheable, err := c.fetchOpenAPIPathsLocked(ctx)
+	if err != nil {
+		return fallback, false, err
+	}
+	keys := make([]string, 0, len(paths))
+	for p := range paths {
+		keys = append(keys, p)
+	}
+	sort.Strings(keys)
+	for _, p := range keys {
 		if match(p) {
 			resolved := p
 			if !strings.HasPrefix(resolved, "/api/") {
 				resolved = "/api" + resolved
 			}
 			if transform != nil {
-				return transform(resolved)
+				return transform(resolved), cacheable, nil
 			}
-			return resolved
+			return resolved, cacheable, nil
 		}
 	}
-	return fallback
+	return fallback, cacheable, nil
 }
 
-func (c *Client) reviewIDTemplate(ctx context.Context) string {
+func (c *Client) reviewIDTemplate(ctx context.Context) (string, error) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	if !c.reviewIDProbed {
-		c.reviewIDProbed = true
-		c.reviewIDClipTemplate = c.resolveTemplateLocked(
+		tmpl, cacheable, err := c.resolveTemplateLocked(
 			ctx,
 			func(p string) bool {
 				return strings.HasSuffix(p, "/clip.mp4") &&
@@ -158,118 +367,157 @@ func (c *Client) reviewIDTemplate(ctx context.Context) string {
 			"",
 			func(p string) string { return strings.ReplaceAll(p, "{id}", "{review_id}") },
 		)
+		if err != nil {
+			return "", err
+		}
+		if cacheable {
+			c.reviewIDProbed = true
+			c.reviewIDClipTemplate = tmpl
+		}
+		return tmpl, nil
 	}
-	return c.reviewIDClipTemplate
+	return c.reviewIDClipTemplate, nil
+}
+
+func (c *Client) cachedTemplate(ctx context.Context, slot *string, match func(string) bool, fallback string, transform func(string) string) (string, error) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if *slot == "" {
+		tmpl, cacheable, err := c.resolveTemplateLocked(ctx, match, fallback, transform)
+		if err != nil {
+			return fallback, err
+		}
+		if cacheable {
+			*slot = tmpl
+		}
+		return tmpl, nil
+	}
+	return *slot, nil
+}
+
+func (c *Client) eventIDTemplateURL(ctx context.Context, slot *string, suffix, fallback, eventID string) (string, error) {
+	tmpl, err := c.cachedTemplate(
+		ctx,
+		slot,
+		func(p string) bool { return strings.HasSuffix(p, suffix) && strings.Contains(p, "{event_id}") },
+		fallback,
+		nil,
+	)
+	return strings.ReplaceAll(tmpl, "{event_id}", quotePathSeg(eventID)), err
+}
+
+func (c *Client) clipURL(ctx context.Context, eventID string) (string, error) {
+	return c.eventIDTemplateURL(ctx, &c.clipTemplate, "/clip.mp4", ClipTemplate, eventID)
 }
 
 // ClipURL resolves the event clip route via OpenAPI with a static fallback.
 func (c *Client) ClipURL(ctx context.Context, eventID string) string {
-	c.mu.Lock()
-	if c.clipTemplate == "" {
-		c.clipTemplate = c.resolveTemplateLocked(
-			ctx,
-			func(p string) bool { return strings.HasSuffix(p, "/clip.mp4") && strings.Contains(p, "{event_id}") },
-			ClipTemplate,
-			nil,
-		)
-	}
-	tmpl := c.clipTemplate
-	c.mu.Unlock()
-	return strings.ReplaceAll(tmpl, "{event_id}", quotePathSeg(eventID))
+	u, _ := c.clipURL(ctx, eventID)
+	return u
 }
 
-// ReviewClipURL resolves a review clip route, preferring Frigate 0.18's review-ID endpoint when advertised.
-func (c *Client) ReviewClipURL(ctx context.Context, camera string, startTS, endTS float64, reviewID string) string {
+func (c *Client) reviewClipURL(ctx context.Context, camera string, startTS, endTS float64, reviewID string) (string, error) {
 	if reviewID != "" {
-		if byID := c.reviewIDTemplate(ctx); byID != "" {
-			return strings.ReplaceAll(byID, "{review_id}", quotePathSeg(reviewID))
+		byID, err := c.reviewIDTemplate(ctx)
+		if err != nil {
+			return "", err
+		}
+		if byID != "" {
+			return strings.ReplaceAll(byID, "{review_id}", quotePathSeg(reviewID)), nil
 		}
 	}
-	c.mu.Lock()
-	if c.reviewClipTemplate == "" {
-		c.reviewClipTemplate = c.resolveTemplateLocked(
-			ctx,
-			func(p string) bool {
-				return strings.HasSuffix(p, "/clip.mp4") &&
-					(strings.Contains(p, "{camera}") || strings.Contains(p, "{camera_name}")) &&
-					strings.Contains(p, "{start_ts}") && strings.Contains(p, "{end_ts}")
-			},
-			ReviewClipTemplate,
-			func(p string) string { return strings.ReplaceAll(p, "{camera_name}", "{camera}") },
-		)
-	}
-	tmpl := c.reviewClipTemplate
-	c.mu.Unlock()
+	tmpl, err := c.cachedTemplate(
+		ctx,
+		&c.reviewClipTemplate,
+		func(p string) bool {
+			return strings.HasSuffix(p, "/clip.mp4") &&
+				(strings.Contains(p, "{camera}") || strings.Contains(p, "{camera_name}")) &&
+				strings.Contains(p, "{start_ts}") && strings.Contains(p, "{end_ts}")
+		},
+		ReviewClipTemplate,
+		func(p string) string { return strings.ReplaceAll(p, "{camera_name}", "{camera}") },
+	)
 	r := strings.NewReplacer(
 		"{camera}", quotePathSeg(camera),
 		"{start_ts}", FormatTS(startTS),
 		"{end_ts}", FormatTS(endTS),
 	)
-	return r.Replace(tmpl)
+	return r.Replace(tmpl), err
+}
+
+// ReviewClipURL resolves a review clip route, preferring Frigate 0.18's review-ID endpoint when advertised.
+func (c *Client) ReviewClipURL(ctx context.Context, camera string, startTS, endTS float64, reviewID string) string {
+	u, _ := c.reviewClipURL(ctx, camera, startTS, endTS, reviewID)
+	return u
+}
+
+func (c *Client) eventClipURL(ctx context.Context, event RecapEvent) (string, error) {
+	if event.Source == "review" && event.EndTime != nil {
+		return c.reviewClipURL(ctx, event.Camera, event.StartTime, *event.EndTime, event.ID)
+	}
+	return c.clipURL(ctx, event.ID)
 }
 
 // EventClipURL returns the appropriate clip URL for a legacy event or review item.
 func (c *Client) EventClipURL(ctx context.Context, event RecapEvent) string {
-	if event.Source == "review" && event.EndTime != nil {
-		return c.ReviewClipURL(ctx, event.Camera, event.StartTime, *event.EndTime, event.ID)
-	}
-	return c.ClipURL(ctx, event.ID)
+	u, _ := c.eventClipURL(ctx, event)
+	return u
+}
+
+func (c *Client) snapshotURL(ctx context.Context, eventID string) (string, error) {
+	return c.eventIDTemplateURL(ctx, &c.snapshotTemplate, "/snapshot.jpg", SnapshotTemplate, eventID)
 }
 
 // SnapshotURL resolves an event snapshot JPEG route.
 func (c *Client) SnapshotURL(ctx context.Context, eventID string) string {
-	c.mu.Lock()
-	if c.snapshotTemplate == "" {
-		c.snapshotTemplate = c.resolveTemplateLocked(
-			ctx,
-			func(p string) bool { return strings.HasSuffix(p, "/snapshot.jpg") && strings.Contains(p, "{event_id}") },
-			SnapshotTemplate,
-			nil,
-		)
-	}
-	tmpl := c.snapshotTemplate
-	c.mu.Unlock()
-	return strings.ReplaceAll(tmpl, "{event_id}", quotePathSeg(eventID))
+	u, _ := c.snapshotURL(ctx, eventID)
+	return u
+}
+
+func (c *Client) recordingSnapshotURL(ctx context.Context, camera string, frameTime float64) (string, error) {
+	tmpl, err := c.cachedTemplate(
+		ctx,
+		&c.recordingSnapshotTemplate,
+		func(p string) bool {
+			return strings.Contains(p, "/recordings/") &&
+				(strings.Contains(p, "{camera}") || strings.Contains(p, "{camera_name}")) &&
+				strings.Contains(p, "{frame_time}") && strings.Contains(p, "snapshot")
+		},
+		RecordingSnapshotTemplate,
+		func(p string) string {
+			return strings.NewReplacer(
+				"{camera_name}", "{camera}",
+				"{format}", "jpg",
+				"{extension}", "jpg",
+			).Replace(p)
+		},
+	)
+	return strings.NewReplacer(
+		"{camera}", quotePathSeg(camera),
+		"{frame_time}", FormatTS(frameTime),
+	).Replace(tmpl), err
 }
 
 // RecordingSnapshotURL resolves a camera recording-frame snapshot route.
 func (c *Client) RecordingSnapshotURL(ctx context.Context, camera string, frameTime float64) string {
-	c.mu.Lock()
-	if c.recordingSnapshotTemplate == "" {
-		c.recordingSnapshotTemplate = c.resolveTemplateLocked(
-			ctx,
-			func(p string) bool {
-				return strings.Contains(p, "/recordings/") &&
-					(strings.Contains(p, "{camera}") || strings.Contains(p, "{camera_name}")) &&
-					strings.Contains(p, "{frame_time}") && strings.Contains(p, "snapshot")
-			},
-			RecordingSnapshotTemplate,
-			func(p string) string {
-				return strings.NewReplacer(
-					"{camera_name}", "{camera}",
-					"{format}", "jpg",
-					"{extension}", "jpg",
-				).Replace(p)
-			},
-		)
+	u, _ := c.recordingSnapshotURL(ctx, camera, frameTime)
+	return u
+}
+
+func (c *Client) eventSnapshotURL(ctx context.Context, event RecapEvent) (string, error) {
+	if event.Source == "review" {
+		if event.DetectionID != "" {
+			return c.snapshotURL(ctx, event.DetectionID)
+		}
+		return c.recordingSnapshotURL(ctx, event.Camera, event.StartTime)
 	}
-	tmpl := c.recordingSnapshotTemplate
-	c.mu.Unlock()
-	return strings.NewReplacer(
-		"{camera}", quotePathSeg(camera),
-		"{frame_time}", FormatTS(frameTime),
-	).Replace(tmpl)
+	return c.snapshotURL(ctx, event.ID)
 }
 
 // EventSnapshotURL returns the snapshot URL for either a legacy event or review item.
 func (c *Client) EventSnapshotURL(ctx context.Context, event RecapEvent) string {
-	if event.Source == "review" {
-		if event.DetectionID != "" {
-			return c.SnapshotURL(ctx, event.DetectionID)
-		}
-		return c.RecordingSnapshotURL(ctx, event.Camera, event.StartTime)
-	}
-	return c.SnapshotURL(ctx, event.ID)
+	u, _ := c.eventSnapshotURL(ctx, event)
+	return u
 }
 
 func (c *Client) doWithRetry(
@@ -297,17 +545,14 @@ func (c *Client) doWithRetry(
 		}
 		hasNextDelay = false
 
-		req, err := c.newRequest(ctx, rawPath, params)
-		if err != nil {
-			return err
-		}
-		for k, v := range headers {
-			req.Header.Set(k, v)
-		}
-		resp, err := c.HTTP.Do(req)
+		resp, err := c.doAuthedRequest(ctx, rawPath, params, headers)
 		if err != nil {
 			if ctx.Err() != nil {
 				return ctx.Err()
+			}
+			var fe *Error
+			if errors.As(err, &fe) {
+				return fe
 			}
 			lastErr = err
 			continue
@@ -347,7 +592,7 @@ func (c *Client) doWithRetry(
 	if errors.As(lastErr, &fe) {
 		return fe
 	}
-	return &Error{Kind: ErrUnreachable, Message: fmt.Sprintf("unreachable API: %v", lastErr)}
+	return &Error{Kind: ErrUnreachable, Message: fmt.Sprintf("unreachable API: %s", c.redactError(lastErr))}
 }
 
 func (c *Client) getJSON(ctx context.Context, rawPath string, params url.Values) (any, error) {
@@ -579,6 +824,9 @@ func (c *Client) downloadURL(ctx context.Context, rawURL, destPath string) (bool
 	if ctx.Err() != nil {
 		return false, ctx.Err()
 	}
+	if c.Log != nil {
+		c.Log(fmt.Sprintf("download failed for %s: %s", rawURL, c.redactError(err)))
+	}
 	return false, nil
 }
 
@@ -609,10 +857,18 @@ func cloneValues(src url.Values) url.Values {
 
 // DownloadEventClip downloads the clip for either a legacy event or review item.
 func (c *Client) DownloadEventClip(ctx context.Context, event RecapEvent, destPath string) (bool, error) {
-	return c.downloadURL(ctx, c.EventClipURL(ctx, event), destPath)
+	u, err := c.eventClipURL(ctx, event)
+	if err != nil {
+		return false, err
+	}
+	return c.downloadURL(ctx, u, destPath)
 }
 
 // DownloadEventSnapshot downloads the snapshot image for Ken Burns fallback.
 func (c *Client) DownloadEventSnapshot(ctx context.Context, event RecapEvent, destPath string) (bool, error) {
-	return c.downloadURL(ctx, c.EventSnapshotURL(ctx, event), destPath)
+	u, err := c.eventSnapshotURL(ctx, event)
+	if err != nil {
+		return false, err
+	}
+	return c.downloadURL(ctx, u, destPath)
 }

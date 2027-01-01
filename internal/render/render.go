@@ -548,8 +548,9 @@ func fetchStats(ctx context.Context, client *frigate.Client, cfg config.RecapCon
 		return map[string]any{"events": len(included), "cameras": distinctCams(), "source": "events"}
 	}
 	rows := summaryRows
+	tzName := config.EffectiveTZName(cfg.TZName)
 	if !hasSummary {
-		fetched, err := client.EventSummary(ctx, "")
+		fetched, err := client.EventSummary(ctx, tzName)
 		if err != nil {
 			return map[string]any{"events": len(included), "cameras": distinctCams(), "source": "events"}
 		}
@@ -559,7 +560,13 @@ func fetchStats(ctx context.Context, client *frigate.Client, cfg config.RecapCon
 	if err != nil {
 		return map[string]any{"events": len(included), "cameras": distinctCams(), "source": "events"}
 	}
-	filtered := manifest.FilterSummaryRows(rows, start, end, cfg.Camera, cfg.Labels)
+	summaryLoc := time.UTC
+	if tzName != "" {
+		if loc, err := config.ResolveTZ(tzName); err == nil && loc != nil {
+			summaryLoc = loc
+		}
+	}
+	filtered := manifest.FilterSummaryRowsInTZ(rows, start, end, summaryLoc, cfg.Camera, cfg.Labels)
 	evCount, camCount := manifest.CountSummary(filtered)
 	return map[string]any{"events": evCount, "cameras": camCount, "source": "summary"}
 }
@@ -644,6 +651,12 @@ func planSingle(ctx context.Context, cfg config.RecapConfig, client *frigate.Cli
 	if err != nil {
 		return nil, err
 	}
+	if mqttTarget != nil && mqttTarget.UseTLS && mqttTarget.CACert == "" && cfg.CACert != "" {
+		if _, err := config.BuildTLSConfig(cfg.CACert, mqttTarget.InsecureTLS, mqttTarget.Host); err != nil {
+			return nil, &mqtt.Error{Config: true, Message: err.Error()}
+		}
+		mqttTarget.CACert = cfg.CACert
+	}
 
 	videoName := videoNameOverride
 	if videoName == "" {
@@ -682,7 +695,7 @@ func planSingle(ctx context.Context, cfg config.RecapConfig, client *frigate.Cli
 	plan := map[string]any{
 		"tool_version":      config.Version,
 		"day":               cfg.DateLabel(),
-		"base_url":          cfg.BaseURL,
+		"base_url":          config.RedactBaseURL(cfg.BaseURL),
 		"encoder":           enc.Name,
 		"hwaccel_requested": cfg.HWAccel,
 		"filters":           manifest.BuildFilters(cfg),
@@ -796,7 +809,7 @@ func maybeFetchSummary(ctx context.Context, client *frigate.Client, cfg config.R
 	if cfg.Source == "review" {
 		return nil, false
 	}
-	rows, err := client.EventSummary(ctx, "")
+	rows, err := client.EventSummary(ctx, config.EffectiveTZName(cfg.TZName))
 	if err != nil {
 		return nil, false
 	}
@@ -869,7 +882,9 @@ func downloadAll(ctx context.Context, client *frigate.Client, included []frigate
 				doneCount++
 				n := doneCount
 				mu.Unlock()
-				logFn(fmt.Sprintf("downloaded %d/%d: %s/%s (%s)", n, len(included), j.event.Camera, j.event.Label, kind))
+				if ok {
+					logFn(fmt.Sprintf("downloaded %d/%d: %s/%s (%s)", n, len(included), j.event.Camera, j.event.Label, kind))
+				}
 			}
 		}()
 	}
@@ -940,6 +955,12 @@ func renderSingle(
 	outPath := filepath.Join(cfg.OutDir, videoName)
 	stagingPath := filepath.Join(cfg.OutDir, videoName+".part")
 	manifestPath := filepath.Join(cfg.OutDir, manifestName)
+	promoted := false
+	defer func() {
+		if !promoted {
+			_ = os.Remove(stagingPath)
+		}
+	}()
 
 	started := time.Now()
 	included, skipped, err := selectForCfg(rawEvents, cfg)
@@ -998,6 +1019,7 @@ func renderSingle(
 		if err := promote(stagingPath, outPath); err != nil {
 			return 0, 0, err
 		}
+		promoted = true
 		return info.Duration, config.QuietSeconds, nil
 	}
 
@@ -1200,6 +1222,7 @@ func renderSingle(
 			if err := promote(stagingPath, outPath); err != nil {
 				return nil, err
 			}
+			promoted = true
 		}
 	}
 
@@ -1275,6 +1298,12 @@ func RenderRecap(ctx context.Context, cfg config.RecapConfig, client *frigate.Cl
 	if err != nil {
 		return nil, err
 	}
+	if mqttTarget != nil && mqttTarget.UseTLS && mqttTarget.CACert == "" && cfg.CACert != "" {
+		if _, err := config.BuildTLSConfig(cfg.CACert, mqttTarget.InsecureTLS, mqttTarget.Host); err != nil {
+			return nil, &mqtt.Error{Config: true, Message: err.Error()}
+		}
+		mqttTarget.CACert = cfg.CACert
+	}
 	enc, err := opts.probeHWAccel(ctx, cfg, logFn)
 	if err != nil {
 		return nil, err
@@ -1288,7 +1317,7 @@ func RenderRecap(ctx context.Context, cfg config.RecapConfig, client *frigate.Cl
 	if enc.HWDecode {
 		hwNote = "+hwdecode"
 	}
-	logFn(fmt.Sprintf("frigate-recap %s  %s %s  encoder %s%s  server %s", config.Version, spanKind, cfg.DateLabel(), enc.Name, hwNote, cfg.BaseURL))
+	logFn(fmt.Sprintf("frigate-recap %s  %s %s  encoder %s%s  server %s", config.Version, spanKind, cfg.DateLabel(), enc.Name, hwNote, config.RedactBaseURL(cfg.BaseURL)))
 
 	rawEvents, pagingNote, err := fetchSourceItems(ctx, client, cfg)
 	if err != nil {
@@ -1327,7 +1356,7 @@ func RenderRecap(ctx context.Context, cfg config.RecapConfig, client *frigate.Cl
 		camManifests[cam] = m
 	}
 	if len(postErrors) > 0 {
-		return nil, postErrors[0]
+		return nil, errors.Join(postErrors...)
 	}
 	return map[string]any{
 		"split_by_camera":   true,

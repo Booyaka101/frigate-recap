@@ -609,6 +609,20 @@ func planCommands(ctx context.Context, cfg config.RecapConfig, segments []Segmen
 	return commands
 }
 
+func resolveMQTTTarget(cfg config.RecapConfig, env map[string]string) (*mqtt.Target, error) {
+	mqttTarget, err := mqtt.ResolveTarget(cfg.MQTTBroker, cfg.MQTTTopic, cfg.MQTTRetain, cfg.MQTTHADiscovery, env)
+	if err != nil {
+		return nil, err
+	}
+	if mqttTarget != nil && mqttTarget.UseTLS && mqttTarget.CACert == "" && cfg.CACert != "" {
+		if _, err := config.BuildTLSConfig(cfg.CACert, mqttTarget.InsecureTLS, mqttTarget.Host); err != nil {
+			return nil, &mqtt.Error{Config: true, Message: err.Error()}
+		}
+		mqttTarget.CACert = cfg.CACert
+	}
+	return mqttTarget, nil
+}
+
 func planSingle(ctx context.Context, cfg config.RecapConfig, client *frigate.Client, enc normalize.VideoEncoder, rawEvents []map[string]any, pagingNote string, summaryRows []map[string]any, hasSummary bool, videoNameOverride string, opts Options) (map[string]any, error) {
 	included, skipped, err := selectForCfg(rawEvents, cfg)
 	if err != nil {
@@ -647,15 +661,9 @@ func planSingle(ctx context.Context, cfg config.RecapConfig, client *frigate.Cli
 	if err != nil {
 		return nil, err
 	}
-	mqttTarget, err := mqtt.ResolveTarget(cfg.MQTTBroker, cfg.MQTTTopic, cfg.MQTTRetain, cfg.MQTTHADiscovery, opts.MQTTEnv)
+	mqttTarget, err := resolveMQTTTarget(cfg, opts.MQTTEnv)
 	if err != nil {
 		return nil, err
-	}
-	if mqttTarget != nil && mqttTarget.UseTLS && mqttTarget.CACert == "" && cfg.CACert != "" {
-		if _, err := config.BuildTLSConfig(cfg.CACert, mqttTarget.InsecureTLS, mqttTarget.Host); err != nil {
-			return nil, &mqtt.Error{Config: true, Message: err.Error()}
-		}
-		mqttTarget.CACert = cfg.CACert
 	}
 
 	videoName := videoNameOverride
@@ -1294,15 +1302,9 @@ func RenderRecap(ctx context.Context, cfg config.RecapConfig, client *frigate.Cl
 	if err != nil {
 		return nil, err
 	}
-	mqttTarget, err := mqtt.ResolveTarget(cfg.MQTTBroker, cfg.MQTTTopic, cfg.MQTTRetain, cfg.MQTTHADiscovery, opts.MQTTEnv)
+	mqttTarget, err := resolveMQTTTarget(cfg, opts.MQTTEnv)
 	if err != nil {
 		return nil, err
-	}
-	if mqttTarget != nil && mqttTarget.UseTLS && mqttTarget.CACert == "" && cfg.CACert != "" {
-		if _, err := config.BuildTLSConfig(cfg.CACert, mqttTarget.InsecureTLS, mqttTarget.Host); err != nil {
-			return nil, &mqtt.Error{Config: true, Message: err.Error()}
-		}
-		mqttTarget.CACert = cfg.CACert
 	}
 	enc, err := opts.probeHWAccel(ctx, cfg, logFn)
 	if err != nil {

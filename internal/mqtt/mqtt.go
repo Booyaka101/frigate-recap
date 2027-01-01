@@ -349,15 +349,18 @@ func PublishManifest(ctx context.Context, target *Target, manifest map[string]an
 	}
 	messages = append(messages, mqttMsg{topic: topic, payload: payloadBytes, retain: target.Retain})
 
+	dialCtx, cancel := context.WithTimeout(ctx, timeout)
+	defer cancel()
 	fail := func(err error) Result {
+		if dialCtx.Err() != nil {
+			err = dialCtx.Err()
+		}
 		msg := deliver.RedactSecrets(err.Error(), target.Secrets)
 		res := Result{Target: targetLabel, OK: false, Retained: target.Retain, Error: msg}
 		logFn(fmt.Sprintf("MQTT publish failed for %s: %s", res.Target, msg))
 		return res
 	}
 
-	dialCtx, cancel := context.WithTimeout(ctx, timeout)
-	defer cancel()
 	addr := net.JoinHostPort(target.Host, strconv.Itoa(target.Port))
 	var dialer net.Dialer
 	rawConn, err := dialer.DialContext(dialCtx, "tcp", addr)
@@ -381,9 +384,6 @@ func PublishManifest(ctx context.Context, target *Target, manifest map[string]an
 		}
 		tlsConn := tls.Client(conn, tlsCfg)
 		if err := tlsConn.HandshakeContext(dialCtx); err != nil {
-			if dialCtx.Err() != nil {
-				return fail(dialCtx.Err())
-			}
 			return fail(err)
 		}
 		conn = tlsConn
@@ -392,16 +392,10 @@ func PublishManifest(ctx context.Context, target *Target, manifest map[string]an
 
 	clientID := newClientID()
 	if _, err := conn.Write(connectPacket(clientID, target)); err != nil {
-		if dialCtx.Err() != nil {
-			return fail(dialCtx.Err())
-		}
 		return fail(err)
 	}
 	var connack [4]byte
 	if _, err := io.ReadFull(conn, connack[:]); err != nil {
-		if dialCtx.Err() != nil {
-			return fail(dialCtx.Err())
-		}
 		return fail(&Error{Message: "broker closed connection unexpectedly"})
 	}
 	if connack[0] != 0x20 || connack[1] != 2 {
@@ -418,16 +412,10 @@ func PublishManifest(ctx context.Context, target *Target, manifest map[string]an
 	for i, msg := range messages {
 		pid := uint16(i + 1)
 		if _, err := conn.Write(publishPacket(msg.topic, msg.payload, msg.retain, pid)); err != nil {
-			if dialCtx.Err() != nil {
-				return fail(dialCtx.Err())
-			}
 			return fail(err)
 		}
 		var puback [4]byte
 		if _, err := io.ReadFull(conn, puback[:]); err != nil {
-			if dialCtx.Err() != nil {
-				return fail(dialCtx.Err())
-			}
 			return fail(&Error{Message: "broker closed connection unexpectedly"})
 		}
 		if puback[0] != 0x40 || puback[1] != 2 || binary.BigEndian.Uint16(puback[2:4]) != pid {

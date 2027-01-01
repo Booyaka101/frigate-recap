@@ -190,23 +190,16 @@ func (c *Client) redactError(err error) string {
 	return msg
 }
 
-// ensureJar attaches a CookieJar if a caller swapped Client.HTTP after construction.
-func (c *Client) ensureJar() {
+func (c *Client) login(ctx context.Context, failedGen uint64, force bool) error {
+	if !c.hasCredentials() {
+		return nil
+	}
 	c.authMu.Lock()
 	defer c.authMu.Unlock()
 	if c.HTTP != nil && c.HTTP.Jar == nil {
 		jar, _ := cookiejar.New(nil)
 		c.HTTP.Jar = jar
 	}
-}
-
-func (c *Client) login(ctx context.Context, failedGen uint64, force bool) error {
-	if !c.hasCredentials() {
-		return nil
-	}
-	c.ensureJar()
-	c.authMu.Lock()
-	defer c.authMu.Unlock()
 	if force {
 		if c.authGen != failedGen {
 			return nil

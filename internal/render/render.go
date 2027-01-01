@@ -889,10 +889,10 @@ func downloadAll(ctx context.Context, client *frigate.Client, included []frigate
 				}
 				doneCount++
 				n := doneCount
-				mu.Unlock()
 				if ok {
 					logFn(fmt.Sprintf("downloaded %d/%d: %s/%s (%s)", n, len(included), j.event.Camera, j.event.Label, kind))
 				}
+				mu.Unlock()
 			}
 		}()
 	}

@@ -11,6 +11,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"sync"
 
 	"github.com/Booyaka101/frigate-recap/internal/config"
 	"github.com/Booyaka101/frigate-recap/internal/deliver"
@@ -466,7 +467,12 @@ func Run(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 		}
 	}
 
-	logFn := func(s string) { fmt.Fprintln(stdout, s) }
+	var logMu sync.Mutex
+	logFn := func(s string) {
+		logMu.Lock()
+		defer logMu.Unlock()
+		fmt.Fprintln(stdout, s)
+	}
 	opts := render.Options{
 		KeepWork: keepWork,
 		Log:      logFn,

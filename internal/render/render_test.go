@@ -332,9 +332,14 @@ func TestNonUTCSummaryRedactionPartCleanupAndSplitErrors(t *testing.T) {
 	// Stale .part MP4 removed when final concat fails.
 	failDir := t.TempDir()
 	cfg.OutDir = failDir
+	var logMu sync.Mutex
 	var logs []string
 	_, err = RenderRecap(context.Background(), cfg, frigate.NewClient(srv.URL, "", ""), Options{
-		Log: func(s string) { logs = append(logs, s) },
+		Log: func(s string) {
+			logMu.Lock()
+			logs = append(logs, s)
+			logMu.Unlock()
+		},
 		ProbeClip: func(_ context.Context, _, p string) (normalize.ClipInfo, error) {
 			return normalize.ClipInfo{Path: p, Duration: 4, Width: 1280, Height: 720}, nil
 		},

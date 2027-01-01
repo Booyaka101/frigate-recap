@@ -6,7 +6,11 @@ Render daily or multi-day Frigate NVR digest MP4s directly into Home Assistant's
 
 1. In Home Assistant, open **Settings -> Add-ons -> Add-on Store -> Repositories**.
 2. Add `https://github.com/Booyaka101/frigate-recap`.
-3. Install **Frigate Recap**, configure `frigate_url` (for example `http://ccab4aaf-frigate:5000` or your LAN Frigate address), and start the add-on.
+3. Install **Frigate Recap**, configure `frigate_url` (for example `http://ccab4aaf-frigate:5000` or `https://frigate.lan:8971`), and start the add-on.
+
+## Authentication & TLS (Frigate 0.16-0.18)
+
+When connecting to Frigate's authenticated port 8971, set `frigate_user` and `frigate_password` so the add-on signs in via `POST /api/login` and automatically refreshes the `frigate_token` session cookie on HTTP `401`. For Frigate's default self-signed HTTPS certificate, set `frigate_ca_cert` to a PEM CA bundle path (for example under `/share/`) or set `frigate_insecure_tls: true`. Existing `frigate_api_key` and `frigate_token` options continue to work for reverse proxies or pre-issued JWTs.
 
 ## Output & Media Browser
 

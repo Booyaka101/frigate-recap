@@ -2,8 +2,10 @@ package mqtt
 
 import (
 	"context"
+	"crypto/rand"
 	"crypto/tls"
 	"encoding/binary"
+	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -45,6 +47,8 @@ type Target struct {
 	Host        string
 	Port        int
 	UseTLS      bool
+	CACert      string
+	InsecureTLS bool
 	Topic       string
 	Username    string
 	HasUsername bool
@@ -180,10 +184,22 @@ func ResolveTarget(broker, topic string, retain, haDiscovery bool, env map[strin
 			secrets = append(secrets, s)
 		}
 	}
+	caCert := strings.TrimSpace(config.EnvLookup(env, "FRIGATE_RECAP_MQTT_CA_CERT"))
+	if caCert == "" {
+		caCert = strings.TrimSpace(config.EnvLookup(env, "FRIGATE_CA_CERT"))
+	}
+	insecureTLS := config.ParseBoolEnv(config.EnvLookup(env, "FRIGATE_RECAP_MQTT_INSECURE_TLS"))
+	if useTLS && (caCert != "" || insecureTLS) {
+		if _, err := config.BuildTLSConfig(caCert, insecureTLS, u.Hostname()); err != nil {
+			return nil, &Error{Config: true, Message: err.Error()}
+		}
+	}
 	return &Target{
 		Host:        u.Hostname(),
 		Port:        port,
 		UseTLS:      useTLS,
+		CACert:      caCert,
+		InsecureTLS: insecureTLS,
 		Topic:       cleanTopic,
 		Username:    username,
 		HasUsername: hasUser,
@@ -302,6 +318,14 @@ type mqttMsg struct {
 	retain  bool
 }
 
+func newClientID() string {
+	var suffix [4]byte
+	if _, err := rand.Read(suffix[:]); err != nil {
+		return fmt.Sprintf("frigate-recap-%d-%08x", os.Getpid(), uint32(time.Now().UnixNano()))
+	}
+	return fmt.Sprintf("frigate-recap-%d-%s", os.Getpid(), hex.EncodeToString(suffix[:]))
+}
+
 // PublishManifest sends the summary (and optional HA Discovery config) using QoS 1 MQTT 3.1.1.
 func PublishManifest(ctx context.Context, target *Target, manifest map[string]any, camera string, timeout time.Duration, logFn func(string)) Result {
 	if timeout <= 0 {
@@ -325,27 +349,40 @@ func PublishManifest(ctx context.Context, target *Target, manifest map[string]an
 	}
 	messages = append(messages, mqttMsg{topic: topic, payload: payloadBytes, retain: target.Retain})
 
+	dialCtx, cancel := context.WithTimeout(ctx, timeout)
+	defer cancel()
 	fail := func(err error) Result {
+		if dialCtx.Err() != nil {
+			err = dialCtx.Err()
+		}
 		msg := deliver.RedactSecrets(err.Error(), target.Secrets)
 		res := Result{Target: targetLabel, OK: false, Retained: target.Retain, Error: msg}
 		logFn(fmt.Sprintf("MQTT publish failed for %s: %s", res.Target, msg))
 		return res
 	}
 
-	dialCtx, cancel := context.WithTimeout(ctx, timeout)
-	defer cancel()
 	addr := net.JoinHostPort(target.Host, strconv.Itoa(target.Port))
 	var dialer net.Dialer
-	conn, err := dialer.DialContext(dialCtx, "tcp", addr)
+	rawConn, err := dialer.DialContext(dialCtx, "tcp", addr)
 	if err != nil {
 		return fail(err)
 	}
-	defer conn.Close()
+	defer rawConn.Close()
+	stopCancel := context.AfterFunc(dialCtx, func() {
+		_ = rawConn.Close()
+	})
+	defer stopCancel()
+
+	var conn net.Conn = rawConn
 	deadline := time.Now().Add(timeout)
 	_ = conn.SetDeadline(deadline)
 
 	if target.UseTLS {
-		tlsConn := tls.Client(conn, &tls.Config{ServerName: target.Host, MinVersion: tls.VersionTLS12})
+		tlsCfg, err := config.BuildTLSConfig(target.CACert, target.InsecureTLS, target.Host)
+		if err != nil {
+			return fail(err)
+		}
+		tlsConn := tls.Client(conn, tlsCfg)
 		if err := tlsConn.HandshakeContext(dialCtx); err != nil {
 			return fail(err)
 		}
@@ -353,7 +390,7 @@ func PublishManifest(ctx context.Context, target *Target, manifest map[string]an
 		_ = conn.SetDeadline(deadline)
 	}
 
-	clientID := fmt.Sprintf("frigate-recap-%d", os.Getpid())
+	clientID := newClientID()
 	if _, err := conn.Write(connectPacket(clientID, target)); err != nil {
 		return fail(err)
 	}

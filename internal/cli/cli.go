@@ -11,6 +11,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"sync"
 
 	"github.com/Booyaka101/frigate-recap/internal/config"
 	"github.com/Booyaka101/frigate-recap/internal/deliver"
@@ -174,6 +175,10 @@ func Run(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 		mqttRetain        = newOptBool()
 		mqttHADiscovery   = newOptBool()
 		baseURLArg        string
+		frigateUser       = newOptString()
+		frigatePassword   = newOptString()
+		caCert            = newOptString()
+		insecureTLS       = newOptBool()
 		tzName            string
 	)
 
@@ -215,6 +220,10 @@ func Run(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 	fs.Var(&mqttRetain, "mqtt-retain", "retain MQTT summary message")
 	fs.Var(&mqttHADiscovery, "mqtt-ha-discovery", "publish Home Assistant MQTT Discovery sensor config")
 	fs.StringVar(&baseURLArg, "base-url", "", "Frigate base URL (default: $FRIGATE_URL)")
+	fs.Var(&frigateUser, "frigate-user", "Frigate username for POST /api/login (default: $FRIGATE_USER)")
+	fs.Var(&frigatePassword, "frigate-password", "Frigate password for POST /api/login (default: $FRIGATE_PASSWORD)")
+	fs.Var(&caCert, "ca-cert", "PEM CA bundle path for self-signed HTTPS (default: $FRIGATE_CA_CERT)")
+	fs.Var(&insecureTLS, "insecure-tls", "skip TLS certificate verification (default: $FRIGATE_INSECURE_TLS)")
 	fs.StringVar(&tzName, "tz", "", "IANA timezone for the day window and lower-third clock")
 
 	if err := fs.Parse(preprocessWebhookFlag(args)); err != nil {
@@ -338,6 +347,27 @@ func Run(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 		return ExitError
 	}
 
+	activeFrigateUser := config.FrigateUserFromEnv()
+	if frigateUser.set {
+		activeFrigateUser = strings.TrimSpace(frigateUser.val)
+	}
+	activeFrigatePassword := config.FrigatePasswordFromEnv()
+	if frigatePassword.set {
+		activeFrigatePassword = frigatePassword.val
+	}
+	if (activeFrigateUser == "") != (activeFrigatePassword == "") {
+		fmt.Fprintln(stderr, "error: --frigate-user and --frigate-password must be set together")
+		return ExitError
+	}
+	activeCACert := config.CACertFromEnv()
+	if caCert.set {
+		activeCACert = strings.TrimSpace(caCert.val)
+	}
+	activeInsecureTLS := config.InsecureTLSFromEnv()
+	if insecureTLS.set {
+		activeInsecureTLS = insecureTLS.val
+	}
+
 	activeBroker := config.MQTTBrokerFromEnv()
 	if mqttBroker.set {
 		activeBroker = mqttBroker.val
@@ -388,6 +418,10 @@ func Run(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 		UntilTime:         untilTime,
 		APIKey:            config.APIKeyFromEnv(),
 		BearerToken:       config.BearerFromEnv(),
+		FrigateUser:       activeFrigateUser,
+		FrigatePassword:   activeFrigatePassword,
+		CACert:            activeCACert,
+		InsecureTLS:       activeInsecureTLS,
 		Source:            source,
 		Severity:          severity.val,
 		Camera:            camera,
@@ -433,11 +467,29 @@ func Run(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 		}
 	}
 
+	var logMu sync.Mutex
+	logFn := func(s string) {
+		logMu.Lock()
+		defer logMu.Unlock()
+		fmt.Fprintln(stdout, s)
+	}
 	opts := render.Options{
 		KeepWork: keepWork,
-		Log:      func(s string) { fmt.Fprintln(stdout, s) },
+		Log:      logFn,
 	}
-	client := frigate.NewClient(cfg.BaseURL, cfg.APIKey, cfg.BearerToken)
+	client, err := frigate.NewClientWithOptions(cfg.BaseURL, frigate.ClientOptions{
+		APIKey:      cfg.APIKey,
+		BearerToken: cfg.BearerToken,
+		Username:    cfg.FrigateUser,
+		Password:    cfg.FrigatePassword,
+		CACert:      cfg.CACert,
+		InsecureTLS: cfg.InsecureTLS,
+		Log:         logFn,
+	})
+	if err != nil {
+		fmt.Fprintf(stderr, "error: %s\n", err)
+		return ExitError
+	}
 	if planOnly {
 		plan, err := render.PlanRecap(ctx, cfg, client, opts)
 		if err != nil {
@@ -533,6 +585,10 @@ delivery and MQTT options:
 
 connection options:
   --base-url URL              Frigate base URL (default: $FRIGATE_URL)
+  --frigate-user USER         Frigate username for /api/login (default: $FRIGATE_USER)
+  --frigate-password PASS     Frigate password for /api/login (default: $FRIGATE_PASSWORD)
+  --ca-cert PATH              PEM CA bundle for self-signed HTTPS (default: $FRIGATE_CA_CERT)
+  --insecure-tls              skip TLS cert verification (default: $FRIGATE_INSECURE_TLS)
   --tz ZONE                   IANA timezone name (default: machine local zone)
   --version                   show version and exit
   -h, --help                  show this help and exit

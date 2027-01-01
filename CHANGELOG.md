@@ -1,5 +1,48 @@
 # Changelog
 
+## 1.1.0 - 2027-01-01
+
+Added native Frigate 0.16-0.18 port 8971 `/api/login` JWT cookie authentication and TLS CA support, alongside timezone stats, OpenAPI discovery, MQTT, manifest, and delivery reliability fixes.
+
+### Added
+
+- `--frigate-user` / `FRIGATE_USER` and `--frigate-password` / `FRIGATE_PASSWORD`
+  (plus Home Assistant add-on options `frigate_user` and `frigate_password`) to
+  authenticate via `POST /api/login` using an `http.CookieJar` for the `frigate_token`
+  JWT cookie, with single-flight automatic re-login on HTTP `401` and immediate
+  `ErrAuth` failure on invalid credentials.
+- `--ca-cert` / `FRIGATE_CA_CERT` and `--insecure-tls` / `FRIGATE_INSECURE_TLS`
+  (plus add-on options `frigate_ca_cert` and `frigate_insecure_tls`) for Frigate's
+  default self-signed HTTPS port 8971. Custom CA bundles preserve system roots and
+  are validated upfront with clear errors on missing or invalid PEM files.
+- Optional MQTT TLS settings `FRIGATE_RECAP_MQTT_CA_CERT` (falling back to
+  `FRIGATE_CA_CERT` / `--ca-cert` when unset) and `FRIGATE_RECAP_MQTT_INSECURE_TLS`.
+
+### Fixed
+
+- Passed the effective IANA timezone (`cfg.TZName` or valid `time.Local` name) to
+  `GET /api/events/summary` and filtered summary rows in that same timezone via
+  `manifest.FilterSummaryRowsInTZ`, stopping non-UTC title cards from double-counting
+  across two UTC calendar dates.
+- Sorted OpenAPI path keys with `sort.Strings` for deterministic route selection,
+  only cached `openAPIProbed` and route templates after definitive probes (retrying
+  transient 429/5xx/I/O failures), and propagated `401`/`403` as `ErrAuth` after
+  single-flight cookie re-login when credentials are configured.
+- Logged concrete HTTP status and I/O errors when clip or snapshot downloads fail
+  while preserving per-clip skip behavior, and stopped progress output from printing
+  `downloaded` on failed items.
+- Replaced PID-only MQTT client IDs (`frigate-recap-1` collisions across Docker
+  containers) with `frigate-recap-<pid>-<8hex>`, and closed active MQTT sockets
+  promptly on context cancellation.
+- Redacted URL userinfo, query parameters, and fragments from startup logs, `--plan`
+  output, manifests (`frigate_url`), and client error messages.
+- Wrote recap manifest JSON atomically via temp file in the destination directory,
+  `Sync`, `Chmod(0644)`, and `os.Rename`.
+- Removed stale `.part` MP4 files on quiet-card, final concat, probe, or promote
+  failures, and aggregated `--split-by-camera` post-render errors with `errors.Join`.
+- Parsed Telegram HTTP `429` JSON `parameters.retry_after` (clamped to `[0, 30]`)
+  when the HTTP `Retry-After` header is absent.
+
 ## 1.0.0 - 2026-12-27
 
 Rewrote the CLI and runtime from Python 3.12 (`httpx`, `Pillow`, `tzdata`) to pure zero-CGO Go 1.26.

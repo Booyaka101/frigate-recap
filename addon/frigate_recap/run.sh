@@ -12,6 +12,10 @@ run_once() {
   [ -f "$ENV_CACHE" ] && . "$ENV_CACHE"
   export FRIGATE_URL="$(opt frigate_url)"
   local v
+  v="$(opt frigate_user)"; [ -n "$v" ] && export FRIGATE_USER="$v"
+  v="$(opt frigate_password)"; [ -n "$v" ] && export FRIGATE_PASSWORD="$v"
+  v="$(opt frigate_ca_cert)"; [ -n "$v" ] && export FRIGATE_CA_CERT="$v"
+  [ "$(opt frigate_insecure_tls)" = "true" ] && export FRIGATE_INSECURE_TLS="1"
   v="$(opt frigate_api_key)"; [ -n "$v" ] && export FRIGATE_API_KEY="$v"
   v="$(opt frigate_token)"; [ -n "$v" ] && export FRIGATE_TOKEN="$v"
 

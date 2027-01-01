@@ -10,10 +10,10 @@
     <source media="(prefers-color-scheme: light)" srcset=".github/assets/btn-1-light.svg">
     <img alt="Quick Start" src=".github/assets/btn-1-light.svg" height="34">
   </picture></a>&nbsp;
-  <a href="https://github.com/Booyaka101/frigate-recap/releases/tag/v1.0.0"><picture>
+  <a href="https://github.com/Booyaka101/frigate-recap/releases/tag/v1.1.0"><picture>
     <source media="(prefers-color-scheme: dark)" srcset=".github/assets/btn-2-dark.svg">
     <source media="(prefers-color-scheme: light)" srcset=".github/assets/btn-2-light.svg">
-    <img alt="Release v1.0.0" src=".github/assets/btn-2-light.svg" height="34">
+    <img alt="Release v1.1.0" src=".github/assets/btn-2-light.svg" height="34">
   </picture></a>&nbsp;
   <a href="#docker"><picture>
     <source media="(prefers-color-scheme: dark)" srcset=".github/assets/btn-3-dark.svg">
@@ -87,7 +87,7 @@ Download a static binary from the [latest release](https://github.com/Booyaka101
 ```console
 $ go install github.com/Booyaka101/frigate-recap/cmd/frigate-recap@latest
 $ frigate-recap --version
-frigate-recap 1.0.0
+frigate-recap 1.1.0
 ```
 
 Static zero-CGO Go binary with embedded IANA timezone data (`time/tzdata`) and zero runtime dependencies beyond `ffmpeg`, `ffprobe`, and a system font (`fonts-dejavu-core` on Debian/Ubuntu). The legacy Python `0.3.0` release remains archived on PyPI.
@@ -259,6 +259,8 @@ frigate-recap [--day YYYY-MM-DD | --from YYYY-MM-DD --to YYYY-MM-DD | --days N]
               [--mqtt-ha-discovery]
               [--out DIR] [--plan] [--keep-work] [--tz ZONE]
               [--font PATH] [--ffmpeg PATH] [--ffprobe PATH] [--base-url URL]
+              [--frigate-user USER] [--frigate-password PASS]
+              [--ca-cert PATH] [--insecure-tls]
 ```
 
 - `--day` is a single local calendar day. Events belong to the day they **start** in, so an event from 23:59 to 00:05 lands in the day it began. Defaults to yesterday, which is what a cron job wants.
@@ -279,7 +281,7 @@ frigate-recap [--day YYYY-MM-DD | --from YYYY-MM-DD --to YYYY-MM-DD | --days N]
 - `--font PATH`, `--ffmpeg PATH`, and `--ffprobe PATH` override auto-detected binaries and card font paths.
 - `--plan` prints the whole render as JSON and exits: segments, durations, lower thirds, the exact ffmpeg filter graphs, skipped reasons. It fetches data but writes nothing, renders nothing, and sends nothing.
 - `--keep-work` preserves the temporary render working directory (downloaded clips, cards, segments).
-- `--base-url URL` overrides `FRIGATE_URL`. `--version` prints the installed version.
+- `--base-url URL` overrides `FRIGATE_URL`. `--frigate-user` / `--frigate-password` authenticate against Frigate port 8971 via `POST /api/login` (`frigate_token` cookie jar with automatic 401 re-login). `--ca-cert PATH` trusts an additional PEM CA bundle and `--insecure-tls` skips TLS verification for self-signed certificates. `--version` prints the installed version.
 
 </details>
 
@@ -289,8 +291,11 @@ frigate-recap [--day YYYY-MM-DD | --from YYYY-MM-DD --to YYYY-MM-DD | --days N]
 | Environment | Meaning |
 |---|---|
 | `FRIGATE_URL` | Base URL of the server (or `--base-url`) |
+| `FRIGATE_USER` / `FRIGATE_PASSWORD` | Username and password for Frigate's `POST /api/login` JWT cookie auth on port 8971 (or `--frigate-user` / `--frigate-password`) |
+| `FRIGATE_CA_CERT` | PEM CA bundle path for self-signed HTTPS certificates (or `--ca-cert`; also used as fallback CA for `mqtts://`) |
+| `FRIGATE_INSECURE_TLS` | Skip TLS certificate verification for Frigate HTTPS (`1`/`true`, or `--insecure-tls`) |
 | `FRIGATE_API_KEY` | Sent as `x-api-key`, the pattern for reverse proxies in front of Frigate |
-| `FRIGATE_TOKEN` | Sent as `Authorization: Bearer ...`, for Frigate's own login JWT (port 8971) |
+| `FRIGATE_TOKEN` | Sent as `Authorization: Bearer ...`, for an existing Frigate login JWT |
 | `FRIGATE_RECAP_FONT` | TrueType font for the cards (or `--font`) |
 | `FRIGATE_RECAP_FFMPEG` / `FRIGATE_RECAP_FFPROBE` | Binary paths if not on `PATH` |
 | `FRIGATE_RECAP_HWACCEL` | Hardware encoder mode: `none`, `auto`, `vaapi`, `nvenc`, `qsv`, `videotoolbox` (or `--hwaccel`) |
@@ -300,11 +305,12 @@ frigate-recap [--day YYYY-MM-DD | --from YYYY-MM-DD --to YYYY-MM-DD | --days N]
 | `FRIGATE_RECAP_MQTT_TOPIC` | MQTT publish topic (default `frigate_recap/status`) |
 | `FRIGATE_RECAP_MQTT_USERNAME` / `FRIGATE_RECAP_MQTT_PASSWORD` | Optional MQTT credentials (fallback: `MQTT_USERNAME`/`MQTT_PASSWORD`) |
 | `FRIGATE_RECAP_MQTT_RETAIN` / `FRIGATE_RECAP_MQTT_HA_DISCOVERY` | Retain MQTT status / publish Home Assistant MQTT Discovery (`1`/`true`) |
+| `FRIGATE_RECAP_MQTT_CA_CERT` / `FRIGATE_RECAP_MQTT_INSECURE_TLS` | Optional PEM CA bundle or TLS verification override for `mqtts://` brokers |
 | `TELEGRAM_BOT_TOKEN` / `TELEGRAM_CHAT_ID` | Required for `--deliver-telegram` (optional `TELEGRAM_API_BASE`) |
 | `DISCORD_WEBHOOK_URL` | Required for `--deliver-discord` |
 | `FRIGATE_RECAP_WEBHOOK_URL` / `FRIGATE_RECAP_WEBHOOK_TOKEN` | Fallback URL and optional bearer token for `--deliver-webhook` |
 
-Frigate's unauthenticated internal port (5000) needs no auth at all; the authenticated port (8971) wants `FRIGATE_TOKEN` from `POST /api/login`.
+Frigate's unauthenticated internal port (5000) needs no auth at all. For Frigate 0.16-0.18's authenticated port (8971), set `FRIGATE_USER` and `FRIGATE_PASSWORD` along with `--ca-cert` (or `--insecure-tls` for the default self-signed certificate), or pass an existing JWT via `FRIGATE_TOKEN`. Credentials and URL userinfo are redacted from logs, `--plan` output, and manifests.
 
 </details>
 

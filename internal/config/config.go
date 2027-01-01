@@ -11,7 +11,7 @@ import (
 )
 
 // Version matches the release tag.
-const Version = "1.0.0"
+const Version = "1.1.0"
 
 const (
 	OutWidth                  = 1920
